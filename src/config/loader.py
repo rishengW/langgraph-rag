@@ -14,11 +14,11 @@ from ..utils.networking import (
     ensure_user_agent,
     parse_dashscope_base_url,
 )
+from .environments import DEFAULT_ENVIRONMENT, active_environment
 from .settings import DEFAULT_URLS, Settings
 
 DEFAULT_CONFIG_DIR = Path("config")
 DEFAULT_CONFIG_FILE = DEFAULT_CONFIG_DIR / "default.yaml"
-DEFAULT_ENVIRONMENT = "development"
 
 SETTING_ENV_NAMES = {
     "qwen_model": "QWEN_MODEL",
@@ -640,7 +640,9 @@ def _is_default_config_file(config_file: str | Path) -> bool:
 
 
 def _environment_config_file() -> Path:
-    environment = os.getenv("RAG_ENV", DEFAULT_ENVIRONMENT).strip().lower()
+    # active_environment validates RAG_ENV against a closed enum, so the
+    # interpolated path can never escape the config directory.
+    environment = active_environment()
     return DEFAULT_CONFIG_DIR / f"{environment}.yaml"
 
 

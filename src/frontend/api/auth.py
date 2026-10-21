@@ -8,6 +8,7 @@ import os
 from fastapi import HTTPException, Request, status
 
 from src.backend.security import Principal
+from src.config.environments import UnknownEnvironmentError, active_environment
 
 
 def _configured_api_key(request: Request) -> str:
@@ -27,10 +28,6 @@ def _configured_principal(request: Request) -> Principal:
 _PROTECTED_ENVIRONMENTS = frozenset({"production", "staging"})
 
 
-def _active_environment() -> str:
-    return os.getenv("RAG_ENV", "development").strip().lower()
-
-
 def require_principal(request: Request) -> Principal:
     """Authenticate the request and return only server-configured identity.
 
@@ -44,7 +41,16 @@ def require_principal(request: Request) -> Principal:
 
     expected_key = _configured_api_key(request)
     if not expected_key:
-        if _active_environment() in _PROTECTED_ENVIRONMENTS:
+        try:
+            environment = active_environment()
+        except UnknownEnvironmentError as exc:
+            # An unrecognized RAG_ENV is a server misconfiguration. Fail closed
+            # rather than guessing whether anonymous access is acceptable.
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"Server misconfigured: {exc}",
+            ) from exc
+        if environment in _PROTECTED_ENVIRONMENTS:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="API key authentication is required but not configured.",

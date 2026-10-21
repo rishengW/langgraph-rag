@@ -5,6 +5,8 @@ from typing import TYPE_CHECKING, Any
 from langchain_core.tools import BaseTool, StructuredTool
 from pydantic import BaseModel, Field
 
+from ._safe_math_parser import parse_math_expression
+
 if TYPE_CHECKING:
     from src.config import Settings
 
@@ -37,8 +39,9 @@ class MathInput(BaseModel):
         min_length=1,
         description=(
             "Math expression in Python/SymPy syntax, e.g. 'x**2 + 3*x', "
-            "'sin(x)*exp(x)', 'x**2 - 4'. Use '**' for powers. For 'solve', "
-            "give the equation expression assumed equal to 0 (e.g. 'x**2 - 4') "
+            "'sin(x)*exp(x)', 'x**2 - 4'. Use '**' for powers and write "
+            "multiplication explicitly ('2*x', not '2x'). For 'solve', give "
+            "the equation expression assumed equal to 0 (e.g. 'x**2 - 4') "
             "or use 'lhs = rhs' form."
         ),
     )
@@ -135,29 +138,21 @@ def solve_math(
 
     try:
         import sympy
-        from sympy.parsing.sympy_parser import (
-            implicit_multiplication_application,
-            parse_expr,
-            standard_transformations,
-        )
     except ImportError as exc:  # pragma: no cover - sympy ships with the deps
         return (
             "SymPy is not installed. Run `python -m pip install sympy` to "
             f"enable the math tool: {exc}"
         )
 
-    transformations = standard_transformations + (implicit_multiplication_application,)
+    var_name = variable.strip() or "x"
 
     def _parse(text: str) -> Any:
-        # parse_expr is SymPy's safe parser: no Python eval of arbitrary code.
-        return parse_expr(
-            text,
-            transformations=transformations,
-            evaluate=True,
-        )
+        # Whitelist AST parser (._safe_math_parser): never evaluates Python
+        # code — its parse_expr predecessor was an RCE primitive.
+        return parse_math_expression(text, variable=var_name)
 
     try:
-        var = sympy.Symbol(variable.strip() or "x")
+        var = sympy.Symbol(var_name)
         if op == "solve":
             return _do_solve(sympy, _parse, raw_expr, var)
         expr = _parse(raw_expr)

@@ -21,6 +21,11 @@ def configure_ssl_from_env() -> None:
     os.environ["CURL_CA_BUNDLE"] = ""
     try:
         ssl._create_default_https_context = cast(Any, ssl._create_unverified_context)
+        logger.warning(
+            "TLS certificate verification is DISABLED process-wide via "
+            "DISABLE_SSL_VERIFY=true — debug use only, never enable in "
+            "staging/production."
+        )
     except Exception as exc:
         logger.warning("Could not disable SSL verification: %s", exc)
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import re
 from typing import TYPE_CHECKING, Any
 
 from langchain_core.tools import BaseTool, StructuredTool
@@ -154,13 +155,24 @@ def _parse_matrix(sympy: Any, raw: str, field: str) -> Any:
         raise _LinAlgError(f"{field} has non-numeric or ragged rows: {exc}") from exc
 
 
+# String matrix entries must be plain numeric literals. Anything richer used
+# to reach sympy.sympify, which evaluates arbitrary SymPy expressions — an
+# arbitrary code execution primitive on hostile input.
+_NUMERIC_ENTRY_RE = re.compile(r"-?\d+(\.\d+)?([eE][-+]?\d+)?$|-?\d+/\d+$")
+
+
 def _to_number(sympy: Any, value: Any) -> Any:
     if isinstance(value, bool):
         raise ValueError("booleans are not valid matrix entries")
     if isinstance(value, (int, float)):
         return sympy.nsimplify(value) if isinstance(value, float) else sympy.Integer(value)
     if isinstance(value, str):
-        return sympy.sympify(value)
+        text = value.strip()
+        if not _NUMERIC_ENTRY_RE.match(text):
+            raise ValueError(
+                f"unsupported matrix entry {value!r}; use plain numbers or 'p/q' fractions"
+            )
+        return sympy.Rational(text)
     raise ValueError(f"unsupported entry {value!r}")
 
 

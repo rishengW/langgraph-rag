@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 from src.config import Settings
 from src.utils.retry import invoke_with_retry
 
+from ..timing import timed_llm_call
 from .common import cached_builder, chat_question_resolver, new_structured_chat_model
 from .search_queries import WEB_SEARCH_MAX_QUERIES
 
@@ -140,10 +141,15 @@ def _paraphrases_for(
 
     try:
         chain = model if model is not None else new_structured_chat_model(settings, _ExpandResult)
-        result = invoke_with_retry(
-            chain,
-            [HumanMessage(content=prompt)],
-            max_retries=settings.dashscope_max_retries,
+        result = timed_llm_call(
+            "expand",
+            settings,
+            lambda: invoke_with_retry(
+                chain,
+                [HumanMessage(content=prompt)],
+                max_retries=settings.dashscope_max_retries,
+            ),
+            prompt_chars=len(prompt),
         )
         paraphrases = _clamp_paraphrases(getattr(result, "paraphrases", None), sub_question)
     except Exception as exc:  # noqa: BLE001 - passthrough fallback by design

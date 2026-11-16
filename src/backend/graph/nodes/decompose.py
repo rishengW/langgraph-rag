@@ -17,6 +17,7 @@ from src.config import Settings
 from src.utils.retry import invoke_with_retry
 
 from ...web_search.query_constraints import validate_query_candidate
+from ..timing import timed_llm_call
 from .common import cached_builder, chat_question_resolver, new_structured_chat_model
 
 logger = logging.getLogger(__name__)
@@ -135,10 +136,15 @@ def decompose_factory(
 
         try:
             chain = structured_llm()
-            result = invoke_with_retry(
-                chain,
-                [HumanMessage(content=prompt)],
-                max_retries=settings.dashscope_max_retries,
+            result = timed_llm_call(
+                "decompose",
+                settings,
+                lambda: invoke_with_retry(
+                    chain,
+                    [HumanMessage(content=prompt)],
+                    max_retries=settings.dashscope_max_retries,
+                ),
+                prompt_chars=len(prompt),
             )
             sub_questions = _clamp_sub_questions(getattr(result, "sub_questions", None), question)
         except Exception as exc:  # noqa: BLE001 - passthrough fallback by design

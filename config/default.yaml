@@ -58,9 +58,12 @@ planning_critic_threshold: 0.7
 web_search_enabled: true
 # Optional compatibility mode. The normal path uses deterministic query cleanup.
 web_search_llm_query_rewrite_enabled: false
-web_search_provider: bing
+# Preferred when TAVILY_API_KEY is configured; otherwise it is skipped.
+web_search_provider: tavily
 # Optional provider priority list. Key-backed providers configured in the
-# environment are automatically prioritized for Mandarin queries.
+# environment are automatically prioritized for Mandarin queries. Automatic
+# HTML fallback uses Bing/Baidu only; DuckDuckGo is manual-only. Enable it with
+# web_search_provider: duckduckgo or add duckduckgo to this list.
 web_search_providers: []
 web_search_provider_fanout: 2
 web_search_max_results: 20

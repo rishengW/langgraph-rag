@@ -13,6 +13,7 @@ from src.config import Settings
 from src.utils.retry import invoke_with_retry
 
 from ...llm.prompts import CONDENSE_PROMPT
+from ..timing import timed_llm_call
 from .common import (
     _truncate_context_text,
     bounded_chat_messages,
@@ -124,10 +125,15 @@ def condense_followup_question(
     llm = model if model is not None else new_chat_model(settings)
     chain = dated_prompt | llm | StrOutputParser()
     try:
-        standalone = invoke_with_retry(
-            chain,
-            {"history": history_text, "question": prompt_question},
-            max_retries=settings.dashscope_max_retries,
+        standalone = timed_llm_call(
+            "condense",
+            settings,
+            lambda: invoke_with_retry(
+                chain,
+                {"history": history_text, "question": prompt_question},
+                max_retries=settings.dashscope_max_retries,
+            ),
+            prompt_chars=len(history_text) + len(prompt_question),
         )
         return (standalone or "").strip() or latest_text
     except Exception as exc:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 import unicodedata
 from collections.abc import Callable, Sequence
 from difflib import SequenceMatcher
@@ -17,6 +18,7 @@ from src.utils.retry import invoke_with_retry
 
 from ...llm.sanitize import strip_citation_artifacts
 from ..events import WebFetchEvent
+from ..timing import timed_llm_call
 from .common import cached_builder, chat_question_resolver, message_text, new_chat_model
 
 logger = logging.getLogger(__name__)
@@ -87,6 +89,7 @@ def web_answer_factory(
         from ...web_search.prompt_builder import build_web_search_prompt
 
         _announce_web_fetches(urls)
+        fetch_started_at = time.monotonic()
         pages = fetch_pages(
             urls,
             timeout=settings.page_load_timeout,
@@ -102,6 +105,13 @@ def web_answer_factory(
             js_retry_budget=settings.web_search_js_retry_budget,
             max_link_density=settings.web_search_max_link_density,
             min_content_words=settings.web_search_min_content_words,
+        )
+        fetch_ms = (time.monotonic() - fetch_started_at) * 1000.0
+        logger.info(
+            "WEB ANSWER FETCH TIMING fetch_ms=%.0f urls=%d pages=%d",
+            fetch_ms,
+            len(urls),
+            len(pages),
         )
 
         # Guard against ungrounded answers: if no fetched page produced
@@ -243,10 +253,15 @@ def web_answer_factory(
             prompt = build_web_search_prompt(question, relevant_pages)
 
         try:
-            result = invoke_with_retry(
-                plain_llm(),
-                [HumanMessage(content=prompt)],
-                max_retries=settings.dashscope_max_retries,
+            result = timed_llm_call(
+                "web_answer",
+                settings,
+                lambda: invoke_with_retry(
+                    plain_llm(),
+                    [HumanMessage(content=prompt)],
+                    max_retries=settings.dashscope_max_retries,
+                ),
+                prompt_chars=len(prompt),
             )
             # Models sometimes reproduce other assistants' citation syntax
             # (e.g. the source-index/line-range marker shape). Our sources

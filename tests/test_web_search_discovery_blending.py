@@ -92,7 +92,7 @@ def test_provider_circuit_opens_after_consecutive_failures(isolated_settings):
         discovery_module._provider_failure_counts.clear()
 
 
-def test_chinese_search_blends_baidu_and_bing_before_duckduckgo(
+def test_chinese_search_blends_baidu_and_bing_without_duckduckgo(
     monkeypatch,
     isolated_settings,
 ):
@@ -145,7 +145,7 @@ def test_chinese_search_blends_baidu_and_bing_before_duckduckgo(
     assert providers["duckduckgo"].calls == []
 
 
-def test_chinese_search_uses_duckduckgo_only_after_primary_pair_misses(
+def test_chinese_search_does_not_fall_back_to_duckduckgo_automatically(
     monkeypatch,
     isolated_settings,
 ):
@@ -168,13 +168,13 @@ def test_chinese_search_uses_duckduckgo_only_after_primary_pair_misses(
         isolated_settings(web_search_top_k=1),
     )
 
-    assert [result.provider for result in results] == ["duckduckgo"]
+    assert results == []
     assert len(providers["baidu"].calls) == 1
     assert len(providers["bing"].calls) == 1
-    assert len(providers["duckduckgo"].calls) == 1
+    assert providers["duckduckgo"].calls == []
 
 
-def test_provider_stage_timeout_allows_final_fallback_without_waiting_for_workers(
+def test_provider_stage_timeout_allows_manual_duckduckgo_fallback_without_waiting(
     monkeypatch,
     isolated_settings,
 ):
@@ -208,6 +208,7 @@ def test_provider_stage_timeout_allows_final_fallback_without_waiting_for_worker
         results = discover_search_results_from_web(
             "南京地铁 2026",
             isolated_settings(
+                web_search_providers=["baidu", "bing", "duckduckgo"],
                 web_search_provider_timeout_seconds=0.05,
                 web_search_deadline_seconds=0.5,
                 web_search_top_k=1,
@@ -259,11 +260,27 @@ def test_search_query_is_prepared_once_for_a_chinese_provider_blend(
     assert providers["bing"].calls[0][0] == "prepared metro query 2026"
 
 
-def test_duckduckgo_configuration_still_keeps_it_as_final_fallback():
-    assert discovery_module._fallback_provider_names("duckduckgo", "English query") == [
+def test_duckduckgo_is_excluded_from_automatic_fallbacks():
+    assert discovery_module._fallback_provider_names("bing", "English query") == [
         "bing",
         "baidu",
+    ]
+    assert discovery_module._fallback_provider_names("bing", "中文查询") == [
+        "baidu",
+        "bing",
+    ]
+
+
+def test_duckduckgo_configuration_enables_it_as_explicit_primary():
+    assert discovery_module._fallback_provider_names("duckduckgo", "English query") == [
         "duckduckgo",
+        "bing",
+        "baidu",
+    ]
+    assert discovery_module._fallback_provider_names("duckduckgo", "中文查询") == [
+        "duckduckgo",
+        "baidu",
+        "bing",
     ]
 
 

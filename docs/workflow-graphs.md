@@ -112,8 +112,9 @@ batch. Deterministic query cleanup is the default; optional LLM query rewriting
 is enabled only by `WEB_SEARCH_LLM_QUERY_REWRITE_ENABLED=true`.
 
 Ordinary queries try the configured provider first, followed by any missing
-providers in Bing → Baidu → DuckDuckGo order. Predominantly Chinese queries
-prefer Baidu → Bing → DuckDuckGo.
+providers in Bing → Baidu order. Predominantly Chinese queries prefer
+Baidu → Bing. DuckDuckGo is manual-only: select it with `WEB_SEARCH_PROVIDER`
+or add it to `WEB_SEARCH_PROVIDERS` to include it explicitly.
 
 ### Auxiliary Tool Loop
 When the agent calls a non-web-search tool (weather, stock, currency, Wikipedia), the
@@ -145,7 +146,7 @@ graph TB
     subgraph "Providers"
         LLM["LLM<br/>DashScope/Qwen<br/>or DeepSeek"]
         Embed["Embeddings<br/>DashScope/Tongyi<br/>or HuggingFace"]
-        Search["Web Search<br/>Bing / Baidu<br/>/ DuckDuckGo"]
+        Search["Web Search<br/>Tavily / API providers<br/>Bing / Baidu<br/>DuckDuckGo (manual)"]
     end
 
     subgraph "Storage"

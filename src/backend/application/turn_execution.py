@@ -14,8 +14,9 @@ from src.errors import RAGError, ResourceNotFoundError
 
 from ..graph.artifacts import extract_artifacts_from_messages
 from ..graph.events import DoneEvent, ErrorEvent, GraphEvent
-from ..graph.executor import GraphExecutor
+from ..graph.executor import ANSWER_NODES, GraphExecutor
 from ..graph.metrics import MetricsCollector
+from ..graph.timing import TurnTiming, log_turn_timing
 from ..mcp import ToolPrincipal, reset_tool_principal, set_tool_principal
 from ..sessions import ChatSession
 from .errors import TurnExecutionError
@@ -103,54 +104,75 @@ class TurnExecutionService:
         lock_held: bool,
         stop_requested: threading.Event,
     ) -> TurnResult:
-        context = nullcontext() if lock_held else session.turn_lock
-        with context, _tool_principal_context(session):
-            try:
-                snapshot = self._snapshot(session)
-            except BaseException as exc:
-                if isinstance(exc, (KeyboardInterrupt, SystemExit)):
-                    raise
-                return self._failed_result(request, exc)
+        # Non-streaming turns call ``graph.invoke`` directly, so only wall-clock
+        # total latency is observable here; per-node and TTFT timings come from
+        # the streaming path's GraphExecutor events.
+        timing = TurnTiming(
+            request_id=request.request_id,
+            thread_id=request.thread_id,
+            transport="invoke",
+            input_chars=len(request.message or ""),
+            stream_tokens=False,
+            answer_nodes=ANSWER_NODES,
+        )
+        outcome = "ok"
+        try:
+            context = nullcontext() if lock_held else session.turn_lock
+            with context, _tool_principal_context(session):
+                try:
+                    snapshot = self._snapshot(session)
+                except BaseException as exc:
+                    if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                        raise
+                    outcome = "error"
+                    return self._failed_result(request, exc)
 
-            try:
-                config = _thread_config(request.thread_id)
-                previous_count = _message_count(session.graph, config)
-                inputs = self._dependencies.build_inputs(session, request.message)
-                result = session.graph.invoke(inputs, config)
-                messages = _result_messages(result)
-                current_messages = (
-                    messages[previous_count:] if previous_count <= len(messages) else messages
-                )
-                artifacts = tuple(extract_artifacts_from_messages(current_messages))
-                answer = _last_assistant_answer(current_messages)
-            except BaseException as exc:
-                self._rollback(session, snapshot)
-                if isinstance(exc, (KeyboardInterrupt, SystemExit)):
-                    raise
-                return self._failed_result(request, exc)
+                try:
+                    config = _thread_config(request.thread_id)
+                    previous_count = _message_count(session.graph, config)
+                    inputs = self._dependencies.build_inputs(session, request.message)
+                    result = session.graph.invoke(inputs, config)
+                    messages = _result_messages(result)
+                    current_messages = (
+                        messages[previous_count:] if previous_count <= len(messages) else messages
+                    )
+                    artifacts = tuple(extract_artifacts_from_messages(current_messages))
+                    answer = _last_assistant_answer(current_messages)
+                except BaseException as exc:
+                    self._rollback(session, snapshot)
+                    if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                        raise
+                    outcome = "error"
+                    return self._failed_result(request, exc)
 
-            if stop_requested.is_set():
-                self._rollback(session, snapshot)
+                if stop_requested.is_set():
+                    self._rollback(session, snapshot)
+                    outcome = "cancelled"
+                    return TurnResult(
+                        thread_id=request.thread_id,
+                        error="Turn cancelled.",
+                        request_id=request.request_id,
+                    )
+                if not answer:
+                    self._rollback(session, snapshot)
+                    outcome = "error"
+                    timing.error_message = "No assistant reply was produced."
+                    return TurnResult(
+                        thread_id=request.thread_id,
+                        error="No assistant reply was produced.",
+                        request_id=request.request_id,
+                    )
+
+                self._complete(session, result, request.thread_id)
                 return TurnResult(
                     thread_id=request.thread_id,
-                    error="Turn cancelled.",
+                    answer=answer,
+                    artifacts=artifacts,
                     request_id=request.request_id,
                 )
-            if not answer:
-                self._rollback(session, snapshot)
-                return TurnResult(
-                    thread_id=request.thread_id,
-                    error="No assistant reply was produced.",
-                    request_id=request.request_id,
-                )
-
-            self._complete(session, result, request.thread_id)
-            return TurnResult(
-                thread_id=request.thread_id,
-                answer=answer,
-                artifacts=artifacts,
-                request_id=request.request_id,
-            )
+        finally:
+            timing.finish(outcome)
+            log_turn_timing(timing)
 
     def _failed_result(
         self,
@@ -211,16 +233,27 @@ class TurnExecutionService:
                 return
 
         def produce_events() -> None:
+            timing = TurnTiming(
+                request_id=request.request_id,
+                thread_id=request.thread_id,
+                transport="stream",
+                input_chars=len(request.message or ""),
+                stream_tokens=request.stream_tokens,
+                answer_nodes=ANSWER_NODES,
+            )
+            outcome = "ok"
             try:
                 context = nullcontext() if lock_held else session.turn_lock
                 with context, _tool_principal_context(session):
                     if stop_requested.is_set():
+                        outcome = "cancelled"
                         return
                     try:
                         snapshot = self._snapshot(session)
                     except BaseException as exc:
                         if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                             raise
+                        outcome = "error"
                         publish(_error_event(exc, request.request_id))
                         return
 
@@ -240,6 +273,7 @@ class TurnExecutionService:
                             inputs,
                             config=_thread_config(request.thread_id),
                             stream_tokens=request.stream_tokens,
+                            timing=timing,
                         )
                         for event in events:
                             if stop_requested.is_set():
@@ -279,15 +313,20 @@ class TurnExecutionService:
                             completed and saw_done and not failed and not stop_requested.is_set()
                         )
                         if completed:
+                            outcome = "ok"
                             self._complete_from_graph(session, request.thread_id)
                         else:
+                            outcome = "cancelled" if stop_requested.is_set() else "error"
                             self._rollback(session, snapshot)
             except BaseException as exc:
+                outcome = "cancelled" if stop_requested.is_set() else "error"
                 if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                     raise
                 if not stop_requested.is_set():
                     publish(_error_event(exc, request.request_id))
             finally:
+                timing.finish(outcome)
+                log_turn_timing(timing)
                 publish(producer_done)
 
         worker = asyncio.create_task(asyncio.to_thread(produce_events))

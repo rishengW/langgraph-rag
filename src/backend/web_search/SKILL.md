@@ -18,4 +18,7 @@ keeps this table in sync with `SUPPORTED_PROVIDER_NAMES` in
 
 JSON API providers require their credential field to be set; HTML providers
 work without configuration. Unknown names raise a `ValueError` listing the
-supported choices. The default provider is `bing`.
+supported choices. The configured default provider is `tavily`, which requires
+`tavily_api_key`; without that key it is skipped. Automatic HTML fallback uses
+Bing/Baidu only. DuckDuckGo is manual-only: select it as `web_search_provider`
+or include it in `web_search_providers`.

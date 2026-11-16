@@ -15,9 +15,12 @@ import sys
 from collections.abc import Iterable
 from contextlib import suppress
 from dataclasses import replace
+from uuid import uuid4
 
 from src.backend.graph.events import DoneEvent, ErrorEvent, TokenEvent, ToolEndEvent, ToolStartEvent
 from src.backend.graph.executor import GraphExecutor
+from src.backend.graph.executor import ANSWER_NODES
+from src.backend.graph.timing import TurnTiming, log_turn_timing
 from src.backend.memory.recall import build_turn_messages
 from src.backend.web_search import (
     discover_urls_from_web,
@@ -201,6 +204,15 @@ def _repl(args: argparse.Namespace) -> None:
                     checkpointer=checkpointer,
                 )
 
+        timing = TurnTiming(
+            request_id=uuid4().hex,
+            thread_id=thread_id,
+            transport="cli",
+            input_chars=len(prompt),
+            stream_tokens=True,
+            answer_nodes=ANSWER_NODES,
+        )
+        outcome = "ok"
         try:
             executor = GraphExecutor(graph)
             answer = ""
@@ -232,6 +244,7 @@ def _repl(args: argparse.Namespace) -> None:
                 inputs,
                 config,
                 stream_tokens=True,
+                timing=timing,
             ):
                 if isinstance(event, ToolStartEvent):
                     if printed_prefix:
@@ -258,12 +271,19 @@ def _repl(args: argparse.Namespace) -> None:
                 elif isinstance(event, ErrorEvent):
                     turn_failed = True
                     print(f"\nError: {event.message}")
+            if turn_failed:
+                outcome = "error"
         except KeyboardInterrupt:
+            outcome = "cancelled"
             print()
             break
         except Exception as exc:
+            outcome = "error"
             print(f"Error: {exc}")
             continue
+        finally:
+            timing.finish(outcome)
+            log_turn_timing(timing)
 
         if streamed_any:
             # Terminate the streamed line.

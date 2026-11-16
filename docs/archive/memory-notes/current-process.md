@@ -150,6 +150,12 @@ or shared web-search vectorstore reuse remains a future optimization.
 
 ## Web Search Providers
 
+> **Historical snapshot — superseded:** the provider list, paths, default, and
+> fallback chain below describe the old implementation. Current behavior is
+> documented in `src/backend/web_search/SKILL.md`: Tavily is the configured
+> default when its API key is present, automatic HTML fallback uses Bing/Baidu,
+> and DuckDuckGo is manual-only. See `docs/archive/README.md`.
+
 Three providers implemented behind a common `WebSearchProvider` protocol:
 
 | Provider | Module | Notes |

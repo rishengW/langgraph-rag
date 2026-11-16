@@ -12,6 +12,7 @@ from src.config import Settings
 from src.utils.retry import invoke_with_retry
 
 from ...llm.sanitize import strip_citation_artifacts
+from ..timing import timed_llm_call
 from .common import QuestionResolver, cached_builder, message_text, new_chat_model
 
 logger = logging.getLogger(__name__)
@@ -50,10 +51,15 @@ def fallback_answer_factory(
             f"Original user question:\n{question}"
         )
         try:
-            response = invoke_with_retry(
-                plain_llm(),
-                [HumanMessage(content=prompt)],
-                max_retries=settings.dashscope_max_retries,
+            response = timed_llm_call(
+                "fallback_answer",
+                settings,
+                lambda: invoke_with_retry(
+                    plain_llm(),
+                    [HumanMessage(content=prompt)],
+                    max_retries=settings.dashscope_max_retries,
+                ),
+                prompt_chars=len(prompt),
             )
         except Exception as exc:  # noqa: BLE001 - final fallback must terminate
             logger.warning("Tool-free fallback answer failed: %s", exc)

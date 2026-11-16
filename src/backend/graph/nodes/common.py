@@ -23,6 +23,7 @@ from ...llm.prompts import (
 )
 from ...llm.provider import build_chat_model, build_structured_chat_model
 from ...llm.sanitize import strip_citation_artifacts
+from ..timing import message_chars, timed_llm_call
 
 logger = logging.getLogger(__name__)
 
@@ -807,10 +808,15 @@ def grade_documents_factory(
 
         llm_failed = False
         try:
-            scored_result = invoke_with_retry(
-                chain,
-                {"question": question, "context": retrieved_docs_text},
-                max_retries=settings.dashscope_max_retries,
+            scored_result = timed_llm_call(
+                "grade_documents",
+                settings,
+                lambda: invoke_with_retry(
+                    chain,
+                    {"question": question, "context": retrieved_docs_text},
+                    max_retries=settings.dashscope_max_retries,
+                ),
+                prompt_chars=len(question) + len(retrieved_docs_text or ""),
             )
         except Exception as exc:
             logger.error("Grade documents error: %s", exc)
@@ -902,10 +908,15 @@ def agent_factory(
         model = tool_model()
 
         try:
-            response = invoke_with_retry(
-                model,
-                messages,
-                max_retries=settings.dashscope_max_retries,
+            response = timed_llm_call(
+                "agent",
+                settings,
+                lambda: invoke_with_retry(
+                    model,
+                    messages,
+                    max_retries=settings.dashscope_max_retries,
+                ),
+                prompt_chars=message_chars(messages),
             )
             # A direct agent answer is user-facing too, so it gets the same
             # citation-artifact cleanup. Tool-call carriers are left untouched.
@@ -965,10 +976,15 @@ def rewrite_factory(
         ]
 
         try:
-            response = invoke_with_retry(
-                plain_llm(),
-                rewrite_prompt,
-                max_retries=settings.dashscope_max_retries,
+            response = timed_llm_call(
+                "rewrite",
+                settings,
+                lambda: invoke_with_retry(
+                    plain_llm(),
+                    rewrite_prompt,
+                    max_retries=settings.dashscope_max_retries,
+                ),
+                prompt_chars=message_chars(rewrite_prompt),
             )
         except Exception as exc:
             logger.error("Rewrite error: %s", exc)
@@ -1009,10 +1025,15 @@ def generate_factory(
 
         cited_urls: list[str] = []
         try:
-            answer = invoke_with_retry(
-                rag_chain,
-                {"context": retrieved_docs_text, "question": question},
-                max_retries=settings.dashscope_max_retries,
+            answer = timed_llm_call(
+                "generate",
+                settings,
+                lambda: invoke_with_retry(
+                    rag_chain,
+                    {"context": retrieved_docs_text, "question": question},
+                    max_retries=settings.dashscope_max_retries,
+                ),
+                prompt_chars=len(question) + len(retrieved_docs_text or ""),
             )
             text = answer if isinstance(answer, str) else str(answer)
             text, cited_urls = validate_citations(strip_citation_artifacts(text), source_urls)

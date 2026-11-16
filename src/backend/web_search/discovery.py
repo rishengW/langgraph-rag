@@ -38,8 +38,8 @@ logger = logging.getLogger(__name__)
 
 BAIDU_VERIFICATION_COOLDOWN_SECONDS = 300.0
 BING_VERIFICATION_COOLDOWN_SECONDS = 300.0
-DEFAULT_PROVIDER_ORDER = ("bing", "baidu", "duckduckgo")
-CHINESE_PROVIDER_ORDER = ("baidu", "bing", "duckduckgo")
+DEFAULT_PROVIDER_ORDER = ("bing", "baidu")
+CHINESE_PROVIDER_ORDER = ("baidu", "bing")
 DEFAULT_PROVIDER_TIMEOUT_SECONDS = 8.0
 DEFAULT_API_PROVIDER_TIMEOUT_SECONDS = 20.0
 DEFAULT_SEARCH_DEADLINE_SECONDS = 30.0
@@ -59,14 +59,17 @@ _LATIN_CHARACTER_RE = re.compile(r"[A-Za-z]")
 
 
 def _fallback_provider_names(provider_name: str, question: str = "") -> list[str]:
-    if _is_predominantly_chinese(question):
-        return list(CHINESE_PROVIDER_ORDER)
-
     normalized = normalize_provider_name(provider_name)
-    # DuckDuckGo is deliberately the last-resort provider. Its package client
-    # may fan out to several upstream engines and make a chat turn take minutes.
-    names = [] if normalized == "duckduckgo" else [normalized]
-    for fallback in (*DEFAULT_PROVIDER_ORDER[:-1], "duckduckgo"):
+    if _is_predominantly_chinese(question):
+        # Preserve the Mandarin-first default, but honor an explicit DuckDuckGo
+        # selection instead of silently removing the requested provider.
+        names = ["duckduckgo"] if normalized == "duckduckgo" else []
+        return _dedupe_provider_names([*names, *CHINESE_PROVIDER_ORDER])
+
+    # DuckDuckGo is manual-only because its package client may fan out to
+    # several upstream engines and make a chat turn take minutes.
+    names = [normalized]
+    for fallback in DEFAULT_PROVIDER_ORDER:
         if fallback not in names:
             names.append(fallback)
     return names

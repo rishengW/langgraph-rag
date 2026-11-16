@@ -31,7 +31,7 @@ memory saver for restart-safe multi-turn state.
 | `src/backend/graph/` | Shared LangGraph builder, state, edges, typed events, executor, and metrics. |
 | `src/backend/graph/nodes/` | Shared node factories for agent, retrieval grading, rewrite, generate, and chat condense. |
 | `src/backend/rag/` | Chroma retriever lifecycle, document loading, and embedding providers. |
-| `src/backend/web_search/` | Baidu and DuckDuckGo discovery providers behind a common protocol. |
+| `src/backend/web_search/` | Key-backed APIs plus Bing/Baidu HTML discovery behind a common protocol; DuckDuckGo is manual-only. |
 | `src/backend/llm/` | LLM provider seam and prompt templates. |
 | `src/frontend/api/` | FastAPI dependency setup, shared models, typed error handlers, and SSE formatting. |
 | `src/frontend/chat/` | Chat CLI, API factory, session integration, static UI, and compatibility wrappers. |

@@ -136,7 +136,7 @@ Key settings:
 | `CHAT_CONTEXT_MAX_CHARS` | `12000` | Hard character budget for the model-side chat projection |
 | `WEB_SEARCH_ENABLED` | `true` | Enable live web search |
 | `WEB_SEARCH_LLM_QUERY_REWRITE_ENABLED` | `false` | Compatibility opt-in for an extra search-query LLM call |
-| `WEB_SEARCH_PROVIDER` | `bing` | Backward-compatible primary/fallback provider |
+| `WEB_SEARCH_PROVIDER` | `tavily` | Primary/fallback provider; requires `TAVILY_API_KEY`, otherwise Bing/Baidu fallback applies |
 | `WEB_SEARCH_PROVIDERS` | empty | Optional comma-separated provider priority list |
 | `WEB_SEARCH_PROVIDER_FANOUT` | `2` | Providers queried concurrently in each discovery stage |
 | `WEB_SEARCH_PROVIDER_TIMEOUT_SECONDS` | `8` | Network timeout for each provider request |
@@ -351,7 +351,7 @@ The agent can be given any combination of these tools via per-tool config flags.
 | Tool | Module | Config flag | Notes |
 |---|---|---|---|
 | `retrieve_source_documents` | `src/backend/rag/chroma_retriever.py` | always on (full graph) | Chroma vectorstore retrieval |
-| `live_web_search` | `src/backend/tools/live_web_search.py` | `WEB_SEARCH_ENABLED=true` (default) | Serper/Brave/Tavily/Bing APIs plus Bing/Baidu/DuckDuckGo HTML fallbacks |
+| `live_web_search` | `src/backend/tools/live_web_search.py` | `WEB_SEARCH_ENABLED=true` (default) | Serper/Brave/Tavily/Bing APIs plus Bing/Baidu HTML fallbacks; DuckDuckGo is manual-only |
 | `get_weather` | `src/backend/tools/weather.py` | `WEATHER_ENABLED=true` | Open-Meteo forecast (city or coordinates), no API key |
 | `get_stock_quote` | `src/backend/tools/stock.py` | `STOCK_ENABLED=true` | yfinance / Yahoo Finance, no API key |
 | `convert_currency` | `src/backend/tools/currency.py` | `CURRENCY_ENABLED=true` | Frankfurter API (201 currencies), no API key |
@@ -713,9 +713,9 @@ Live web search supports key-backed APIs and HTML fallbacks in `src/backend/web_
 - **Bing API** (`BingApiWebSearch`) - configured Microsoft Bing Search endpoint
 - **Bing** (`BingWebSearch`) - HTML fallback with optional recency filter
 - **Baidu** (`BaiduWebSearch`) - HTML fallback with CAPTCHA detection
-- **DuckDuckGo** (`DuckDuckGoWebSearch`) - bounded HTML fallback
+- **DuckDuckGo** (`DuckDuckGoWebSearch`) - manual-only bounded HTML provider
 
-Configured API providers are automatically prioritized for predominantly Chinese queries. Discovery runs ordered provider stages with `web_search_provider_fanout=2`, independent adapter timeouts, a shared overall deadline, and per-provider circuit breakers. A stage ends provider fallback only when it yields at least two usable URLs, so a single weak hit no longer suppresses every remaining provider; thinner stages keep their URLs and the next stage merges more recall on top. If no API key is configured, Mandarin search falls back to concurrent Baidu/Bing HTML discovery and then DuckDuckGo. An explicitly injected provider remains pinned for tests and integrations.
+Configured API providers are automatically prioritized for predominantly Chinese queries. Discovery runs ordered provider stages with `web_search_provider_fanout=2`, independent adapter timeouts, a shared overall deadline, and per-provider circuit breakers. A stage ends provider fallback only when it yields at least two usable URLs, so a single weak hit no longer suppresses every remaining provider; thinner stages keep their URLs and the next stage merges more recall on top. If no API key is configured, Mandarin search falls back to concurrent Baidu/Bing HTML discovery. DuckDuckGo is never an automatic fallback; enable it explicitly with `WEB_SEARCH_PROVIDER=duckduckgo` or add it to `WEB_SEARCH_PROVIDERS`. An explicitly injected provider remains pinned for tests and integrations.
 
 ### Filtering pipeline
 
@@ -795,7 +795,7 @@ git diff --check                            # Whitespace check
 
 - The chat model is configurable via `LLM_PROVIDER` — DashScope (`qwen-plus`) or DeepSeek (`deepseek-v4-pro`). Embeddings always use DashScope/Tongyi unless `embedding_model` is set to a HuggingFace model.
 - Existing Chroma stores with incompatible embedding metadata are rebuilt automatically on startup.
-- Key-backed search APIs are preferred for Mandarin when configured. Otherwise search uses the bounded Bing/Baidu/DuckDuckGo HTML fallbacks. CAPTCHA and repeated network failures open temporary provider circuits instead of blocking every expanded query.
+- Key-backed search APIs are preferred for Mandarin when configured. Otherwise search uses the bounded Bing/Baidu HTML fallbacks; DuckDuckGo is available only when explicitly selected. CAPTCHA and repeated network failures open temporary provider circuits instead of blocking every expanded query.
 - Noise filtering is measured rather than pattern-matched: structural page assessment and the learned domain prior are on by default, and semantic similarity is available as an opt-in recall layer. The tradeoff is that structural filtering needs a fetch first, so a noisy URL still costs one concurrent request.
 - The agent system prompt (`AGENT_SYSTEM_PROMPT` in `src/backend/llm/prompts.py`) tells the model to answer directly when tools aren't needed — covering math, general knowledge, programming concepts, definitions, well-established stable facts (founding dates, capitals, public figures), and chitchat — so the graph avoids unnecessary retrieval/rewrite cycles.
 - Reranking (`RERANK_STRATEGY`) defaults to lexical (keyword-based); `embedding` uses cosine similarity against embedding vectors; `hybrid` combines both; `cross_encoder` reranks the head with the DashScope TextReRank API (`RERANK_MODEL`, default `gte-rerank-v2`), and chunks beyond `RERANK_MAX_CHUNKS` keep lexical order.

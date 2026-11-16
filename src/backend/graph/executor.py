@@ -26,6 +26,7 @@ from .events import (
     WebFetchEvent,
 )
 from .metrics import MetricsCollector
+from .timing import TurnTiming
 
 logger = logging.getLogger(__name__)
 
@@ -97,14 +98,30 @@ class GraphExecutor:
         *,
         stream_tokens: bool = False,
         token_nodes: frozenset[str] = ANSWER_NODES,
+        timing: TurnTiming | None = None,
     ) -> Iterator[GraphEvent]:
         # REFACTOR: Emit typed lifecycle events while preserving chunk streaming.
         # When ``stream_tokens`` is True, also emit per-token ``TokenEvent``s
         # from the answer-producing nodes via LangGraph's combined stream modes
         # (``updates`` for node lifecycle + ``messages`` for LLM token chunks).
-        if stream_tokens:
-            yield from self._stream_with_tokens(inputs, config, token_nodes)
-            return
+        # ``timing`` observes every emitted event so the caller can log the
+        # turn's total latency, first-token latency, and per-node durations.
+        source = (
+            self._stream_with_tokens(inputs, config, token_nodes)
+            if stream_tokens
+            else self._stream_updates(inputs, config)
+        )
+        for event in source:
+            if timing is not None:
+                timing.observe(event)
+            yield event
+
+    def _stream_updates(
+        self,
+        inputs: Mapping[str, Any],
+        config: Mapping[str, Any] | None,
+    ) -> Iterator[GraphEvent]:
+        """Emit lifecycle events from LangGraph's default ``updates`` stream."""
 
         final_output: Mapping[str, Any] | None = None
         artifacts: list[dict[str, Any]] = []
@@ -274,12 +291,14 @@ class GraphExecutor:
         *,
         stream_tokens: bool = False,
         token_nodes: frozenset[str] = ANSWER_NODES,
+        timing: TurnTiming | None = None,
     ) -> AsyncIterator[GraphEvent]:
         for event in self.stream(
             inputs,
             config=config,
             stream_tokens=stream_tokens,
             token_nodes=token_nodes,
+            timing=timing,
         ):
             yield event
 

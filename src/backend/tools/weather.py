@@ -42,7 +42,12 @@ class WeatherInput(BaseModel):
 
     city: str | None = Field(
         default=None,
-        description="City or place name. Use this unless coordinates are known.",
+        description=(
+            "City or place name. Use this unless coordinates are known. The current "
+            "Open-Meteo geocoder may return no match for Chinese names with its "
+            "English locale; after a no-match result, retry once with an English "
+            "place name or use exact latitude/longitude instead."
+        ),
     )
     latitude: float | None = Field(default=None, ge=-90, le=90)
     longitude: float | None = Field(default=None, ge=-180, le=180)
@@ -81,7 +86,11 @@ def build_weather_tool(
         description=(
             "Get current weather and a short forecast for a city or latitude/"
             "longitude. Use for current temperature, humidity, wind, and "
-            "weather forecast questions."
+            "weather forecast questions. Chinese names may return no match under "
+            "the current English geocoding locale; after a no-match result, use "
+            "an English place name or exact coordinates. If location resolution "
+            "succeeds but the forecast API times out or fails, do not retry with "
+            "alternate spellings or coordinates; report the upstream failure."
         ),
         args_schema=WeatherInput,
     )

@@ -25,6 +25,7 @@ from src.backend.web_search import bing as bing_module
 from src.backend.web_search import discover_urls_from_web as core_discover_urls_from_web
 from src.backend.web_search import discovery as discovery_module
 from src.backend.web_search import duckduckgo as duckduckgo_module
+from src.backend.web_search.api_providers import TavilyWebSearch
 from src.backend.web_search.common import is_noise_url, select_top_urls, url_quality_score
 
 
@@ -55,7 +56,27 @@ def test_provider_implementations_satisfy_protocol():
     assert isinstance(DuckDuckGoWebSearch(), WebSearchProvider)
 
 
-def test_factory_selects_bing_default_and_provider_aliases(isolated_settings):
+def test_web_search_tool_description_has_explicit_negative_boundaries(
+    isolated_settings,
+):
+    tool = build_web_search_tool(isolated_settings())
+    description = tool.description
+
+    assert "DO NOT use it for math, logic" in description
+    assert "code explanation or rewriting" in description
+    assert "translation, summarizing or editing text the user supplied" in description
+    assert "stable well-established facts" in description
+    assert "files uploaded to this chat" in description
+    assert "Do not use web search to replace an available specialized tool" in description
+    assert "use web_fetch to read its original text or summarize_url" in description
+    assert "use retrieve_source_documents first when available" in description
+    assert "Preserve named entities, identifiers, exact titles" in description
+    assert "<current-year>" in description
+    assert "2026" not in description
+    assert "Returns provider-ranked result URLs, not page content" in description
+
+
+def test_factory_selects_tavily_default_and_provider_aliases(isolated_settings):
     settings = isolated_settings(
         web_search_region="us-en",
         web_search_timelimit="w",
@@ -66,7 +87,7 @@ def test_factory_selects_bing_default_and_provider_aliases(isolated_settings):
     bing = get_search_provider("bing", settings)
     baidu = get_search_provider("baidu", settings)
     duckduckgo = get_search_provider("ddg", settings)
-    default_provider = get_search_provider(config=isolated_settings())
+    default_provider = get_search_provider(config=isolated_settings(tavily_api_key="test-key"))
     settings_only_provider = get_search_provider(isolated_settings(web_search_provider="baidu"))
 
     assert isinstance(bing, BingWebSearch)
@@ -82,7 +103,7 @@ def test_factory_selects_bing_default_and_provider_aliases(isolated_settings):
     assert duckduckgo.timelimit == "w"
     assert duckduckgo.verify_ssl is False
     assert duckduckgo.timeout == 7
-    assert isinstance(default_provider, BingWebSearch)
+    assert isinstance(default_provider, TavilyWebSearch)
     assert isinstance(settings_only_provider, BaiduWebSearch)
 
 
@@ -792,6 +813,41 @@ def test_build_web_search_tool_formats_injected_provider_results(isolated_settin
         ]
     )
     assert provider.calls == [("phase two", 3)]
+
+
+def test_web_search_tool_forwards_graph_deadline_through_config(isolated_settings):
+    calls = []
+
+    def discover(query, _settings, _provider, *, deadline_at=None):
+        calls.append((query, deadline_at))
+        return ["https://example.com/a"]
+
+    tool = build_web_search_tool(isolated_settings(), discovery=discover)
+
+    result = tool.invoke(
+        {"query": "current release"},
+        config={"configurable": {"web_turn_deadline_at": 1_800_000_000.0}},
+    )
+
+    assert "https://example.com/a" in str(result)
+    assert calls == [("current release", 1_800_000_000.0)]
+
+
+def test_web_search_tool_keeps_legacy_discovery_signature(isolated_settings):
+    calls = []
+
+    def discover(query, _settings, _provider):
+        calls.append(query)
+        return ["https://example.com/legacy"]
+
+    tool = build_web_search_tool(isolated_settings(), discovery=discover)
+
+    tool.invoke(
+        {"query": "legacy"},
+        config={"configurable": {"web_turn_deadline_at": 1_800_000_000.0}},
+    )
+
+    assert calls == ["legacy"]
 
 
 def test_build_web_search_tool_reports_empty_results(isolated_settings):

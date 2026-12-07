@@ -1,6 +1,8 @@
 # Test Suite Map
 
-Every file in `tests/` read and catalogued. 80 `test_*.py` files + `conftest.py` (81 files total, ~1.1 MB of Python), split into 8 thematic groups.
+The repository contains 94 unique `test_*.py` files + `conftest.py` (95 files total), split into 8 thematic groups. `test_resource_ownership_quotas.py` appears in two groups, so group file counts sum to 95 entries rather than 94 unique test files.
+
+The catalogue below is a historical static map, not a live count. Later focused updates are recorded explicitly; rerun collection/counting before using it as a current inventory.
 
 **Read method:** each group was read in full (not sampled) by a dedicated reader; shared infrastructure and the cross-cutting claims below were re-verified directly against the working tree.
 
@@ -8,22 +10,56 @@ Every file in `tests/` read and catalogued. 80 `test_*.py` files + `conftest.py`
 
 ---
 
-## 0. Environment status — the suite cannot run here
+## 0. Environment status — current focused verification
 
-This is the single most important thing in this document. `tests/` is well-structured but the local venv is missing declared dev dependencies, so **nothing collects**:
+The static catalogue below was originally written on 2026-09-14 when the local
+environment lacked test dependencies. That environment snapshot is obsolete.
+On 2026-11-16, the project `.venv` successfully ran the focused web-search and
+configuration suites: **197 passed**. The command used `-o addopts=` because the
+local environment did not have the `pytest-timeout` plugin required by the
+configured `--timeout=120` option. Installing `requirements-dev.txt` restores
+normal project pytest options.
 
-```
-$ python -c "import langchain_core"
-ModuleNotFoundError: No module named 'langchain_core'
-
-$ python -m pytest --version
-__main__.py: error: unrecognized arguments: --timeout=120
-```
-
-- `tests/conftest.py:7` does `from langchain_core.messages import AIMessage` — a hard import at collection time, not inside a test. Every test file dies before the first assertion runs.
-- `pyproject.toml:44-48` sets `addopts = ["-q", "--tb=short", "--timeout=120"]`. The `--timeout` flag requires the `pytest-timeout` plugin, which is also absent.
-- Both are declared in `requirements-dev.txt` (`pytest>=8.0,<9`, `pytest-cov>=5.0,<7`, `pytest-timeout>=2.3,<3`, `hypothesis>=6.100,<7`). So this is an **uninstalled-environment problem, not a test-suite problem** — `pip install -r requirements-dev.txt` should clear both.
-- Consequence for this document: no statement below is backed by a test run. Everything is static analysis — imports resolved against `src/`, assertions read off the source. **Line numbers and names are verifiable; pass/fail is not.**
+On 2026-11-24, later focused checks verified request-timing rotation
+(**22 passed**), actual usage/retry/ownership/tool-policy/timing accounting
+(**95 passed**), and the TLS production gate with environments/configuration
+(**135 passed across two invocations**). On 2026-11-29, PDF creation,
+configuration, artifact transport, upload/download and cleanup checks passed
+(**169 passed, 1 skipped**); the skip was a directory-symlink case unavailable
+in the local Windows environment. The subsequent full suite passed
+(**1680 passed, 5 skipped**) after isolating dotenv mutations in the TLS gate
+test. On 2026-12-01, prompt trust-boundary, stale-memory filtering, and runtime
+tool-inventory regressions passed with the full suite (**1685 passed, 5 skipped**).
+Subsequent load-error categorization, DOM-content browser waits, cross-language
+relevance, urllib3 live-socket discovery, DNS rotation/connection-reuse, and
+verified-TLS host fallback checks passed with the full suite
+(**1704 passed, 5 skipped**). Real public-page checks also confirmed the GLM
+cross-language match and a successful direct Xueqiu load after the peer fixes.
+The shared web-turn budget, bounded transient-HTTP retry, provider-deadline
+propagation, and post-deadline expansion guards later passed with the full suite
+(**1717 passed, 5 skipped**). Early return after sufficient page loads, recent-failure
+URL cooldown, browser-retry gating for true load failures, and their configuration
+regressions then passed with the full suite (**1722 passed, 5 skipped**). Optional
+page-proxy configuration, HTTP/PDF/Playwright forwarding, proxy-peer validation,
+credential-safe transport errors, and graph wiring passed with the full suite
+(**1731 passed, 5 skipped**). Expanded cross-language aliases, provider-metadata
+rescue, CJK multi-entity guard correction, and Latin-entity anchoring passed with
+the full suite (**1734 passed, 5 skipped**). Remote reader client, factory
+selection, error handling, and credential-safe request tests passed with the full
+suite (**1744 passed, 5 skipped**). Subsequent direct-first proxy fallback and
+its focused regression tests were added; final full-suite verification remains
+pending because the command classifier was unavailable at that time. The later
+cross-encoder lexical-edge admission review, raw-score alignment, fail-closed
+provider behavior, and configuration checks passed **151 focused tests**. Full
+suite and lint verification remain pending for the same classifier availability.
+The subsequent BM25 scorer, BM25 + raw-cross-encoder fusion, per-page score
+components, and request-scoped `Edge relevance score` logging passed **158 focused
+tests**; full-suite and lint verification remain pending. Startup-boundary
+`APPLICATION_RUN_START` separators and per-request BM25/cross-encoder score logs
+are covered by `tests/test_application_logging.py` and the lightweight web-answer
+integration tests.
+The catalogue remains a static analysis map except where later entries explicitly
+record test updates.
 
 ---
 
@@ -44,7 +80,7 @@ Tiny and deliberately minimal. Three fixtures, one hook:
 
 ---
 
-## Group 1 — Web search & fetch (17 files)
+## Group 1 — Web search & fetch (18 files)
 
 The largest cluster and the most duplicated. Covers the whole retrieval-then-rank pipeline under `src/backend/web_search/` (24 submodules) plus the tool and utility seams around it.
 
@@ -66,10 +102,11 @@ Counts below are `def test` definitions, verified by grep — two independent re
 | test_search_api_providers.py | **3** (1 parametrize) | `web_search.api_providers` + `factory` | Parametrised over Serper (POST, `organic.link/title/snippet`), Brave (GET, `web.results`), Tavily (POST, `results`), BingApi (GET, `webPages.value`) — each normalised to one `SearchResult` with `provider._session.calls[0][0] == method` and timeout 8.0; `SerperWebSearch(api_key="")` raises `ValueError("requires an API key")`; `get_search_provider` builds all four, `"bing_api"` → `BingApiWebSearch`, Tavily timeout 20.0 |
 | test_summarize_url_tool.py | **4** | `backend.tools`, `tools.summarize_tool` | `ftp://` → `"unsupported url"`; a readable page is fetched, summarised, and returned as `"Summary of Example Article"` with focus and page text both verified inside the captured prompt; unreadable page → `"could not read content"`; `build_summarize_url_tool(...).name == "summarize_url"` |
 | test_web_search_claim_consensus.py | **3** | `web_search.claim_consensus.assess_status_consensus` | One official page → `"supported"`, `categorical_allowed=True`; secondaries need two independent domains (single → `"insufficient"`, `categorical_allowed=False`, `"unverified"` in `prompt_instruction`); two contradicting secondaries → `"conflicting"` with `"conflict"` in `prompt_instruction` |
-| test_web_search_query_constraints.py | **3** | `web_search.query_constraints` + `query_prep` | `extract_query_constraints` on `小米 SU7 Ultra 2026 款价格` → language `"mixed"`, identifiers `{su7, ultra}`, 小米 in entities, years `{2026}`, `PRICE_INTENT` set; `validate_query_candidate` rejects an English translation and an invented 2026 while accepting a same-language partial; `plan_search_queries` for 《南京市住房租赁管理办法》 yields 2 queries, the second carrying the quoted title, `site:gov.cn` and `生效日期`, no `COMPARISON_INTENT` |
+| test_web_search_query_constraints.py | **5** | `web_search.query_constraints` + `query_prep` | `extract_query_constraints` on `小米 SU7 Ultra 2026 款价格` → language `"mixed"`, identifiers `{su7, ultra}`, 小米 in entities, years `{2026}`, `PRICE_INTENT` set; `validate_query_candidate` rejects an English translation and an invented 2026 while accepting a same-language partial; accepts a re-spaced CJK rewrite (`金正恩对中国国事访问的新闻` → `金正恩 中国 国事访问 新闻`) by bigram coverage while still rejecting a rewrite that abandons the original noun phrase; `plan_search_queries` for 《南京市住房租赁管理办法》 yields 2 queries, the second carrying the quoted title, `site:gov.cn` and `生效日期`, no `COMPARISON_INTENT` |
 | test_web_fetch_events.py | **2** | `graph.builder`, `graph.events`, `graph.executor`, `graph.nodes.web_answer` | `WebFetchEvent` URLs from merged `source_urls` arrive as `["https://a.test/one","https://b.test/two"]` through `GraphExecutor.astream(stream_tokens=True)` with `total == 2` and `node == "web_answer"`, followed by a done event carrying `"grounded answer"`; a direct `web_answer_factory` call without a stream context does not raise on announcement. Only test in the suite building a module via `ModuleType` + `monkeypatch.setitem(sys.modules, …)` |
+| test_url_security.py | **12** | `utils.url_security`, HTTP/PDF/Playwright loaders | Public destinations accepted; loopback/private/link-local/metadata hosts rejected; credentials sanitized; public-to-private redirects blocked; connected peer must match approved DNS; all three loaders and the custom-header branch reject loopback before I/O |
 | test_urls.py | **2** | `src.utils.urls.parse_url_input` | Returns `None` for `None`, `""`, `" , "` and `[]`; CSV strings and nested lists split and strip to `["https://a.test","https://b.test","https://c.test"]` |
-| | **173** | | **17 files, 173 test functions** |
+| | **185** | | **18 files, 185 test functions** |
 
 **Zero live network in the entire group.** HTTP is faked at module level (`monkeypatch.setattr(baidu_module, "urlopen", ...)`, `bing_module.urlopen`, `duckduckgo_module.load_ddgs`, injectable `FakeSession`/`FakeResponse`). API keys are hardcoded fake strings passed into `Settings` — never read from the environment, so there is no CI env-variable failure mode. The only non-faked filesystem dependency is the SKILL.md drift check.
 
@@ -96,13 +133,15 @@ Mandarin query rewriting/expansion, bounded search fan-out, and an offline searc
 
 ---
 
-## Group 3 — File & language tool suites (13 files)
+## Group 3 — File & language tool suites (16 files including the later PDF suite)
 
 Every language/format tool family has its own `<lang>_edit.py` + `<lang>_file.py` pair under `src/backend/tools/`, and public tools are never merged into shared modules. **The convention holds.**
 
 | File | Source module | Operations covered | Third-party lib |
 |---|---|---|---|
 | test_file_tools.py | `src/backend/tools` package root (read-only readers) | `read_text_file`, `read_word_document`, `read_excel_spreadsheet`, `read_pdf` + ~18 parametrized code/file readers | openpyxl (hard) |
+| test_env_file.py | `tools.env_file`, `tools._files` | Compound `.env.example` and uppercase env-style suffixes are readable; exact `.env` / `.env.local` names stay protected; non-env suffix rejected | — |
+| test_list_files_tool.py | `tools.list_files`, `mcp.providers.DocumentToolProvider` | Root/subdirectory listing with sizes, directories-first sorting, hidden-entry filtering, truncation, empty directories, traversal/missing/file-target/protected-name refusal, tool naming, provider registration and feature gating | — |
 | test_typescript_edit.py | `tools.typescript_edit` | `create_` / `edit_` / `inspect_typescript_file` — the reference suite, 13 tests | — |
 | test_text_edit.py | `tools.text_edit` | `create_` / `edit_` / `inspect_text_file` | — |
 | test_markdown_edit.py | `tools.markdown_edit` | `create_` / `edit_` / `inspect_markdown_file` | — |
@@ -112,13 +151,14 @@ Every language/format tool family has its own `<lang>_edit.py` + `<lang>_file.py
 | test_excel_create.py | `tools.excel_create` | `create_excel_spreadsheet` (Node `@oai/artifact-tool`) | openpyxl + Node runtime |
 | test_excel_edit.py | `tools.excel_edit` | `edit_excel`, `inspect_excel` — deepest coverage of the group | openpyxl (hard) |
 | test_word_edit.py | `tools.word_edit` | `create_` / `edit_` / `inspect_word_document` | python-docx (`importorskip`) |
+| test_pdf_create.py | `tools.pdf_create`, `graph.artifacts`, `mcp.providers` | Structured headings, paragraphs, lists, tables and page breaks; Unicode text and font fallback; bounded/clean output; cross-session and symlink denial; collision-safe names; tool registration/invocation and download artifact normalization | ReportLab + pypdf (hard) |
 | test_powerpoint_edit.py | `tools.powerpoint_edit` | `edit_powerpoint`, `inspect_powerpoint` — thinnest | python-pptx (`importorskip`) |
 | test_zip_file.py | `tools.zip_file` | `read_zip_entry`, `inspect_zip_file` only | — |
 | test_code_edit.py | `build_*_edit_tools` across 16 code langs + `jsonl_edit` | `create_` / `inspect_` / `edit_<lang>_file` × 16 | — |
 
 **Sandbox.** `conftest.py` provides no file fixtures; every file test builds its own scope under pytest `tmp_path` — `file_root = tmp_path/"files"`, `session_root = tmp_path/"files"/"chat_uploads"/"thread-a"` — passed in as `file_read_root`. Fully isolated per test. All suites test path-traversal and cross-session denial. One exception: `test_excel_create.py:15-24` resolves `node_modules` relative to CWD and shells out to `node`, skipping if the `@oai/artifact-tool` runtime is absent.
 
-**Convention compliance.** Pairs exist for: c, go, groovy, haskell, html, java, javascript, json, julia, latex, log, lua, markdown, matlab, php, prolog, python, r, ruby, rust, shell, sql, swift, text, typescript, yaml. Document family: `excel_{create,edit,file}`, `word_{edit,file}`, `pdf_file`. Deviations from the pair pattern: `powerpoint_edit.py` has **no** `powerpoint_file.py` (inspect bundled into the edit module); `csv_edit.py` has **no** `csv_file.py` (no CSV read tool); `jsonl_edit.py` has no file reader; `zip_file.py` has no edit counterpart. `test_file_tools.py:9-35` and `test_code_edit.py:7-21` import builders from the **package root** `src.backend.tools`, so they pin the `__all__` publish list; dedicated suites import from the module path.
+**Convention compliance.** Pairs exist for: c, go, groovy, haskell, html, java, javascript, json, julia, latex, log, lua, markdown, matlab, php, prolog, python, r, ruby, rust, shell, sql, swift, text, typescript, yaml. Document family: `excel_{create,edit,file}`, `word_{edit,file}`, `pdf_{create,edit,file}`. Deviations from the pair pattern: `powerpoint_edit.py` has **no** `powerpoint_file.py` (inspect bundled into the edit module); `csv_edit.py` has **no** `csv_file.py` (no CSV read tool); `jsonl_edit.py` has no file reader; `zip_file.py` has no edit counterpart. `test_file_tools.py:9-35` and `test_code_edit.py:7-21` import builders from the **package root** `src.backend.tools`, so they pin the `__all__` publish list; dedicated suites import from the module path.
 
 ---
 
@@ -132,12 +172,12 @@ Long-term memory is a JSON document store (`long_term_memory.json`, written atom
 | test_memory_extraction_properties.py | `memory.extraction` | 8-way (case → status, watermark) matrix; timeout gives status `failed` / detail `model_timeout` and discards the late response; `run()` never raises for any of four failure seams; watermark above turn count clamped to 1 and repaired on session start; session scope binds to the extracted thread; exactly one content-free log record per outcome |
 | test_memory_extraction_integration.py | `frontend.chat.memory_hooks`, `memory.scheduler`, `memory.watermark` | `build_extraction_runtime` returns `None` without touching the checkpointer when either flag is off; `SessionWatermarkStore` prefers persisted 7 over session attribute 2 and writes both; `on_session_start` picks most-recent with greatest-id tiebreak, filters deleted/zero-turn/current, marks an over-age winner done without replacement, schedules 1 of 100 on adoption; HTTP returns **before** a blocked worker finishes; a hook raising `ZeroDivisionError` still returns 200; failed turns never call `after_turn` and mask the real error; CLI shuts down on exit and on `KeyboardInterrupt` |
 | test_memory_integration.py | `graph.builder`, `llm.prompts`, `memory.recall` | Both heavy and lightweight resolvers expose save/recall/forget when `memory_enabled` and omit them when disabled; enabling memory adds exactly those 3 tool names; prompt names every memory tool and says REMEMBER and RECALL; memory note precedes upload note precedes `HumanMessage`; injection is **read-only** (file bytes and `last_recalled_at` unchanged); session memory injected only for its own thread; history serialization drops the note |
-| test_memory_mutations.py | `memory.store` | `save` trims and returns a 32-char hex id, casefolds categories, dedupes tags; duplicate save updates only tags + `updated_at`, keyed on category+scope; validation order content→category→scope→tags; limit checks run **before** secret screening; credential-looking content refused without echoing the secret; LRU eviction prefers never-recalled, spans scopes, ties on ascending id; `recall` stamps `last_recalled_at` only; `forget` by id is idempotent and deletes at most one; `forget` by query caps at `MAX_FORGET_DELETES`; `purge_session` removes one thread only; **8 threads × 20 saves lose nothing** |
-| test_memory_store.py | `memory.serialization`, `memory.store` | 12 hand-enumerated documents round-trip field by field with zero warnings and byte-identical re-serialization, including a document at the 500-record cap; missing/unusable required field skips only that record and names its position; `resolve_store_path` refuses `..` traversal; corrupt file quarantined as `.corrupt-*` that never collides; atomic writes retry `os.replace` 4 times with 0.05/0.10/0.20 backoff then raise `MemoryWriteError` leaving target and temp untouched; concurrent readers never see a partial document |
-| test_memory_tools.py | `tools.memory_tool` | Pydantic inputs reject blank/over-long content, over-long query, >10 tags; the three tools are `save_memory`, `recall_memory`, `forget_memory`; no tool exposes `config`, `thread_id`, `path`, `file` or `directory` in its args; `thread_id_from_config` trims and rejects non-dict/blank/`None`; validation failure, secret refusal, any exception including `MemoryError`, and a rejected store path all return a `MEMORY_ERROR:` string under 500 chars; a broken logger doesn't change the outcome; the **11th call in a turn is refused** without persisting; budget shared across all three tools |
+| test_memory_mutations.py | `memory.store` | `save` trims and returns a 32-char hex id, casefolds categories, dedupes tags; duplicate save updates only tags + `updated_at`, keyed on category+scope; validation order content→category→scope→tags; limit checks run **before** secret screening; credential-looking content refused without echoing the secret; LRU eviction prefers never-recalled, spans scopes, ties on ascending id; `recall` stamps `last_recalled_at` only; `forget` by id is idempotent and deletes at most one; `forget` by query filters stopwords, requires all terms, refuses multiple matches by default, and caps explicitly opted-in batch deletion at `MAX_FORGET_DELETES`; `purge_session` removes one thread only; **8 threads × 20 saves lose nothing** |
+| test_memory_store.py | `memory.serialization`, `memory.store` | 12 hand-enumerated documents round-trip field by field with zero warnings and byte-identical re-serialization, including a document at the 500-record cap; missing/unusable required field skips only that record and names its position; `resolve_store_path` refuses `..` traversal; unsupported/future schema versions raise instead of becoming empty current-version documents; original bytes are quarantined before new writes, and failed quarantine blocks both reads and writes without touching the original; corrupt file quarantined as `.corrupt-*` that never collides; atomic writes retry `os.replace` 4 times with 0.05/0.10/0.20 backoff then raise `MemoryWriteError` leaving target and temp untouched; concurrent readers never see a partial document |
+| test_memory_tools.py | `tools.memory_tool` | Pydantic inputs reject blank/over-long content, over-long query, >10 tags; the three tools are `save_memory`, `recall_memory`, `forget_memory`; no tool exposes `config`, `thread_id`, `path`, `file` or `directory` in its args; `thread_id_from_config` trims and rejects non-dict/blank/`None`; validation failure, secret refusal, any exception including `MemoryError`, and a rejected store path all return a `MEMORY_ERROR:` string under 500 chars; a broken logger doesn't change the outcome; the **11th call in a turn is refused** without persisting; `forget_memory` exposes `allow_multiple` but defaults it to false and requires explicit opt-in for multiple matches; budget shared across all three tools |
 | test_memory_recall_note.py | `memory.recall`, `memory.transcript` | `build_memory_note` respects `max_chars` emitting only whole records, scores against the first 500 chars, is `None` for no match/empty store/1-char terms; note building changes neither file bytes, `mtime_ns` nor `last_recalled_at`; `MemoryCallBudget` allows exactly 10 then refuses, resets per thread and turn; `build_turn_messages` orders note, upload, question |
 | test_memory_transcript.py | `memory.transcript` | `message_role` maps Human/AI/System/Tool; `normalize_message_content` flattens content blocks and drops non-text; `count_turns` counts only user messages; `is_memory_note` detects the marker; `select_slice` keeps only user/assistant pairs above the watermark and skips an injected note mid-transcript; `render_slice` never exceeds its budget across six budgets and applies the 200-message cap before the character cap |
-| test_memory_primitives.py | `memory.relevance`, `memory.secrets` | `normalize_content` casefolds and collapses whitespace; `derive_query_terms` drops 1-char and duplicate terms, caps at 50; `relevance_score` substring-matches CJK; `rank_records` orders by score → recency → ascending id and sorts unparseable timestamps oldest; `find_secret_match` detects 10 patterns (PEM, `sk_token`, AWS, bearer, `password=`, `API_KEY:`, `db_passwd`, `token:`) and never returns the secret |
+| test_memory_primitives.py | `memory.relevance`, `memory.secrets` | `normalize_content` casefolds and collapses whitespace; `derive_query_terms` drops 1-char and duplicate terms, caps at 50; `relevance_score` substring-matches CJK; `rank_records` orders by score → recency → ascending id and sorts unparseable timestamps oldest; `find_secret_match` detects PEM, `sk_token`, AWS, bearer, env assignments, quoted JSON keys, and provider-prefixed names such as `DASHSCOPE_API_KEY`, and never returns the secret |
 | test_memory_scheduler.py | `memory.scheduler` | Two slots allow two submissions then refuse while both run; `wait_idle` frees the slot; workers are daemon threads and **shutdown never joins them** (verified with a thread class that raises if `join` is called); a raising runner still releases its slot |
 | test_memory_watermark.py | `memory.watermark` | `coerce_watermark` accepts 0…1,000,000 and maps above-max, negatives, `True`, `False`, `"3"`, `3.0`, `None`, `{}`, `[]` to 0; survives a hostile object raising from `__int__` and `__eq__`; booleans rejected rather than read as ints; `WATERMARK_KEY == "extraction_watermark"` |
 
@@ -147,22 +187,29 @@ Long-term memory is a JSON document store (`long_term_memory.json`, written atom
 
 ---
 
-## Group 5 — Graph & RAG core (10 files)
+## Group 5 — Graph & RAG core (16 files)
 
 The LangGraph topology, state schema and RAG interfaces.
 
 | File | Source module | What it asserts |
 |---|---|---|
-| test_lightweight_graph_web_answer_integration.py | `graph.nodes.web_answer`, `build_lightweight_graph`, `route_after_web_answer*` | The heavyweight file: web answer grounding, content-fetch / readability / structure filtering, retry/fallback routing |
+| test_lightweight_graph_web_answer_integration.py | `graph.nodes.web_answer`, `build_lightweight_graph`, `route_after_web_answer*` | The heavyweight file: web answer grounding, content-fetch / readability / structure filtering, cross-encoder page re-ranking (order changes but no page is dropped; provider failure keeps the incoming order), retry/fallback routing |
 | test_conditional_expansion_nodes.py | `nodes.decompose`, `nodes.expand`, `nodes.merge` | Atomic-question bypass, clamping, dedupe, URL ranking/canonicalization, top-k, domain diversity |
 | test_graph_builder.py | `graph.builder` | `build_graph`, `_resolve_tools`, `_resolve_lightweight_tools`, node/tool override injection, legacy `src.frontend.chat.graph.build_chat_graph` delegation |
 | test_graph_state_and_nodes.py | `graph.state` (`RAGState`), `nodes.common`, `nodes.condense` | State channels, bounded messages, rerank, grade factory, `GRADE_PROMPT`; pins `ChatState is RAGState` |
 | test_rag_interfaces.py | `src/backend/rag/*` | Embedding protocols, document loading/quality, Chroma retriever, cache, `build_retriever_tool` |
+| test_chunk_context.py | `rag.chunk_context`, `rag.chroma_retriever`, config loader | Disabled no-op, prefix prepending with metadata preservation, empty/failed/None-content fallback, source-scoped in-memory and disk cache, corrupt-cache tolerance, prefix/excerpt bounds, env/YAML/documentation alignment, embedding-config rebuild semantics, context-cache preservation when clearing Chroma |
+| test_llamaindex_adapter.py | `rag.llamaindex_adapter`, `rag.chroma_retriever` | Hierarchical parent/child construction and degenerate-size rejection, vector+BM25 reciprocal-rank fusion, vector-only fallback, dense-child auto-merge to parents, docstore persistence, LlamaIndex type stripping, hybrid/hierarchical/enhanced-tool retriever paths, unchanged legacy path without flags |
+| test_rag_benchmark.py | `rag.benchmark` | Case/query-string-insensitive recall, partial recall and k cutoff, reciprocal rank, provenance completeness, aggregate/grouped evaluation, unknown-query and invalid-golden-set rejection, run capture and persistence round-trip, table rendering, CLI JSON output |
+| test_structure_aware_chunking.py | `rag.document_loader` | HTML and Markdown heading-aware splitting, extraction-failure empty result, plain-text passthrough, and structure-aware feature-flag gating in the loader |
+| test_upload_indexer.py | `rag.upload_indexer`, `rag.chroma_retriever` | Text/DOCX/PDF/CSV parsing and source metadata, unsupported/empty/corrupt input rejection, huge-text truncation, archive exclusion, quality filtering and splitting, chunk-cap enforcement, add/replace-by-source indexing, capability-tolerant chunk deletion |
 | test_graph_artifacts.py | `graph.artifacts` | AMap marker/route + file artifact normalization, bounds, rejection, extraction |
 | test_planning_reflection.py | `nodes.planning` | `normalize_plan`, `planner_node`, `subgoal_dispatcher_node`, `route_subgoals`, `reflection_revise_node`, `route_after_self_critique`, plus end-to-end wiring in both graphs |
 | test_graph_executor.py | `graph.executor`, `graph.metrics` | Event translation, token streaming, artifact dedupe/accumulation, `MetricsCollector` |
+| test_request_timing.py | `graph.timing`, `graph.executor`, `utils.redaction` | **22 collected tests in the 2026-11-24 focused run**: original timing/TTFT/redaction behavior plus size rotation, backup pruning, invalid-bound fail-closed handling, and write-failure isolation |
 | test_fallback_answer.py | `nodes.fallback_answer` | Preserved-question prompt, refusal fallback on model failure |
-| test_retry.py | `src/utils/retry` | *Not graph* — `call_with_retry`, `is_retryable_connection_error` |
+| test_retry.py | `src/utils/retry` | *Not graph* — retryable-error detection, actual subsequent-attempt charging across all three model retry helpers, and propagation of quota rejection without another attempt |
+| test_usage_metering.py | `backend.security.usage_metering`, `backend.application`, `graph.timing`, `mcp.policy` | Added later. Non-reserving request admission, non-committing preflight, provider usage before bounded estimation, post-call settlement beyond a limit, one charge per actual tool invocation, invalid-input non-charging, and sync/streaming worker scope propagation |
 
 **Topology as the tests describe it.** State is `RAGState` (TypedDict, `total=False`) with `ChatState` as an alias; sub-models `SubGoal`, `SubGoalResult`, `AnswerCritique`, `WebSearchResultMetadata`; channels include `messages` (Annotated `add_messages`), `subgoal_results` (Annotated `operator.add`), `search_queries`, `web_search_results(_metadata)`, `web_answer_attempts`, `expansion_attempted`, `answer_critique`, `reflection_retry_count`.
 
@@ -175,7 +222,7 @@ Edges live in `graph/edges.py`: `route_after_agent` (+ `_with_critique`), `route
 
 ---
 
-## Group 6 — Chat application, HTTP API, sessions, config (7 files)
+## Group 6 — Chat application, HTTP API, sessions, config (9 files)
 
 The user-facing layer and its configuration.
 
@@ -185,6 +232,9 @@ The user-facing layer and its configuration.
 | test_sessions.py | `backend.sessions` | Registry create/get/list/delete with cleanup; `delete` removes the isolated Chroma dir; `cleanup_expired` removes only stale sessions and only their dir; `get` touches for TTL (and `touch=False` does not); `settings_for_session` shares Chroma for defaults, isolates under `chroma_dir/chat/<thread>` with a suffixed collection name for custom sources; `InMemoryStorage` copies metadata (mutation of a loaded copy doesn't leak); SQLite round-trip, update, delete, `list_ids`/`list_metadata` ordering; optional persistence with touch throttling at `TOUCH_PERSIST_INTERVAL_SECONDS`; `update_sources` replaces the graph and persists; `restore` from metadata; extraction watermark round-trips and survives a registry touch; legacy metadata defaults the watermark and backfills `config`; schema version written to a `schema_version` table; `SQLiteMemorySaver` restores graph state after reopen, persists one row per thread in `thread_state`, migrates a legacy single-`checkpoint_state` pickled blob, and serializes writes |
 | test_chat_application_services.py | `backend.application` (`TurnExecutionService`, `SessionLifecycleService`) | Snapshot/restore discipline: completion snapshots and runs the hook; `ErrorEvent` followed by `DoneEvent` restores the **exact** snapshot and runs no hook; stream cancellation closes the generator, waits, and rolls back; stream preserves event order and artifacts; non-streaming failure restores the snapshot, skips `sync_sources` and `after_turn`, and sanitizes to `"Internal server error. Request ID: correlation-id"`; success calls `sync_sources` **before** `after_turn`; `SessionLifecycleService.start` builds the graph once; `/chat/{id}/history` is guarded by the global API key (401 vs 200) |
 | test_config.py | `config.loader`, `config.settings` | 48 tests. Parse helpers; web-search/page-load defaults aligning with `config/default.yaml`; env-only AMap secrets with configurable timeout; `.env.example` documentation checks; per-language edit flag defaults (`word`/`powerpoint`/`excel`/`text`/`markdown`/`typescript`/`excel_create`) cross-checked against env and docs; YAML flat values and lists; **precedence CLI > env > yaml > defaults**; clamping of chat context bounds; opt-in flags for lightweight web search, LLM query rewrite, agent tools, JS policy, readability thresholds, page-load cache TTL, document quality, rerank strategy, `page_load_max_concurrency`; DeepSeek provider (requires key; defaults to DashScope); long-term-memory settings (env, boolean accepted values, out-of-range ints, non-integer ints, invalid default scope, `recall_top_k` may exceed `max_records`, YAML); extraction settings (same four validation shapes, YAML, transcript vs record char bounds are independent); and `test_no_extraction_model_setting_exists` |
+| test_upload_security.py | `frontend.api.upload_security`, `frontend.chat.api` | Content-Length rejected before route execution; chunked bodies capped without middleware buffering; batch file-count limit returns an error and saves no files |
+| test_environments.py | `config.environments`, `config.loader`, `frontend.api.auth` | Closed environment enum, blank/unset fallback, case/whitespace normalization, unknown-value rejection, `RAG_ENV` path-traversal rejection, and fail-closed authentication for an unknown environment |
+| test_tls_production_gate.py | `utils.networking`, `config.loader` | Added 2026-11-24. Ten focused cases: production/staging reject `DISABLE_SSL_VERIFY=true` before SSL or CA-bundle mutation; development/testing retain the local override; non-true values do not disable verification; dotenv loading rechecks the gate |
 | test_api_dependencies.py | `frontend.api.dependencies`, `frontend.chat.api` | Legacy model import path still resolves (`chat_api.StartChatRequest is StartChatRequest`); `initialize_chat_app_state` preserves an existing registry and graph-factory lock across re-initialization; the full chat contract — `POST /chat`, `GET /health` → `{"status": "ok"}`, `POST /chat/{id}/message` → `{thread_id, answer, error, artifacts}`, `GET /chat/{id}/history` → turns, `DELETE /chat/{id}` → `{"status": "deleted"}` and registry emptied, graph built exactly once with `rebuild_vectorstore=False`; the graph factory receives `session_root = file_read_root/chat_uploads/<thread>` and `thread_id`; web-search mode **ignores the request's `web_search` toggle** and refreshes source URLs every turn with `rebuild_vectorstore=True`; lightweight mode is graph-owned (no `discover_urls_from_web` call, graph built once) |
 | test_resource_ownership_quotas.py | `backend.security`, `backend.sessions`, `frontend.chat.api` | Ownership and quotas. Registry authorizes a complete owner and never touches a foreign probe (`get_owned` by wrong principal or wrong tenant returns `None` without bumping `last_accessed_at`); v1 SQLite rows migrate as ownerless; checkpoint operations require the recorded owner and normalize every failure to the same `"Resource not found."`; each of 6 quota dimensions enforced individually; concurrency separate per principal and tenant; window expiry bounded by `max_tracked_identities`; the HTTP boundary covers session, stream, upload, artifact download and delete in one test with caller identity headers spoofed to prove they're ignored; `principal_id`/`tenant_id` in the request body → **422**; tenant request quota shared across principals → **429** with `{"detail": {"code": "QUOTA_EXCEEDED", "message": "Request quota exceeded."}}`; out-of-range quota env rejected; plus a Hypothesis ownership-confinement property (Req 4.1–4.6) |
 | test_api_auth.py | `frontend.api.auth`, `frontend.api.amap_proxy.ClientRateLimiter` | `require_principal` fails closed with **503** and an "API key" detail in `production`/`staging` when no `API_KEY` is set; stays open outside protected environments (default principal `api-key-client`); with a key set, missing → **401**, `Bearer secret-key` → 200. `ClientRateLimiter` bounds requests per window, slides the window, and evicts stale clients |
@@ -194,13 +244,16 @@ The user-facing layer and its configuration.
 
 ---
 
-## Group 7 — Agent tools, persona, answer sanitizer, AMap & geo (8 files)
+## Group 7 — Agent tools, persona, answer sanitizer, AMap & geo (11 files)
 
 | File | Source module | What it asserts |
 |---|---|---|
-| test_tool_catalog_policy.py | `backend.mcp`, `backend.mcp.catalog`, `graph.builder`/`events`/`executor`/`metrics` | Immutable catalog composition + policy pipeline. Deep immutability of `ToolDescriptor`/`ToolCatalogSnapshot`; duplicate-name rejection before publication; name validation (leading digit, spaces, reserved `mcp__` namespace); schema validation (unsupported constructs, property/enum/byte/depth caps, JSON-serializability); source/risk enum enforcement; descriptor schema must match the dispatch schema; MCP namespace must match `server_name`; atomic generational publication with the failed candidate closed and the prior generation retained; policy wrapping preserves `BaseTool` and applies redaction + char/byte bounds + audit events stamped with the generation; authorize-before-validate with non-disclosing denials; catalog × runtime allowlist **intersection**; unknown-input rejection before invocation; principal/tenant rate limits; concurrency slot retained until blocked work exits; cancellation releases limits; audit-sink failure does not bypass redaction; a Hypothesis non-disclosure/bounds property; the graph attaches one immutable snapshot to both model and dispatcher and revalidates injected snapshots |
+| test_tool_catalog_policy.py | `backend.mcp`, `backend.mcp.catalog`, `graph.builder`/`events`/`executor`/`metrics` | Immutable catalog composition + policy pipeline. Deep immutability of `ToolDescriptor`/`ToolCatalogSnapshot`; duplicate-name rejection before publication; name validation (leading digit, spaces, reserved `mcp__` namespace); schema validation (unsupported constructs, property/enum/byte/depth caps, JSON-serializability); source/risk enum enforcement; descriptor schema must match the dispatch schema; MCP namespace must match `server_name`; atomic generational publication with the failed candidate closed and the prior generation retained; policy wrapping preserves `BaseTool` and applies redaction (including provider-prefixed and quoted JSON secret shapes) + char/byte bounds + audit events stamped with the generation; authorize-before-validate with non-disclosing denials; catalog × runtime allowlist **intersection**; unknown-input rejection before invocation; principal/tenant rate limits; concurrency slot retained until blocked work exits; cancellation releases limits; audit-sink failure does not bypass redaction; a Hypothesis non-disclosure/bounds property; the graph attaches one immutable snapshot to both model and dispatcher and revalidates injected snapshots |
 | test_agent_tools.py | `backend.tools.*` | Behavior of the 11 non-file agent tools: weather, currency, wikipedia, stock, directions, map, math, datetime, statistics, linalg, number-theory |
-| test_prompt_persona.py | `backend.llm.prompts`, `config.loader._coerce_setting` | Default prompts contain "Donald Trump"; `agent_system_prompt("")`/`rag_prompt("")` drop the persona but keep tool rules and `{current_date}`; `TRUMP_AGENT_PERSONA`/`TRUMP_RAG_PERSONA` are literal substrings of the defaults; `agent_persona_style` defaults to `"trump"`, coerces lowercase, `None` falls back, unknown values raise `ValueError` |
+| test_math_resource_bounds.py | `tools._safe_math_parser`, `tools.linalg_tool`, `tools.number_theory_tool` | Exponent/special-function/AST/integer bounds; matrix dimensions and advanced-operation caps; number-theory integer-bit limits; all rejection happens before expensive evaluation |
+| test_safe_math_parser.py | `tools._safe_math_parser`, `tools.math_tool` | Numeric/operator parsing, constants/free symbols, whitelisted functions, code-execution payload rejection, expression-length bound, no filesystem side effects through `solve_math`, and preservation of ordinary computation |
+| test_linalg_tool.py | `tools.linalg_tool` | Numeric string matrix entries accepted, non-literal entries and execution payloads rejected without side effects, and plain matrix operations preserved |
+| test_prompt_persona.py | `backend.llm.prompts`, `config.loader._coerce_setting` | Default prompts contain "Donald Trump"; `agent_system_prompt("")`/`rag_prompt("")` drop the persona but keep tool rules and `{current_date}`; runtime tool names are deduplicated, sorted, JSON-escaped, and separated from third-party descriptions; RAG/condense remain human-message prompts and RAG/grading explicitly treat sources as untrusted data; `TRUMP_AGENT_PERSONA`/`TRUMP_RAG_PERSONA` are literal substrings of the defaults; `agent_persona_style` defaults to `"trump"`, coerces lowercase, `None` falls back, unknown values raise `ValueError` |
 | test_answer_sanitizer.py | `backend.llm.sanitize`, `graph.nodes.web_answer`, `graph.executor`, `web_search.*` | Strips `【199†L91-L126】` / ASCII `[199†L91-L126]` dagger citations, bare `†L9-L9` refs, `[oaicite:0]` / `【oaicite:12】` tool residue, `citeTurn3Search2` tokens; tidies the whitespace it leaves; **preserves** URLs, markdown links, ordinary `[1]`/`[sic]`, and a lone `†`. Streaming `CitationArtifactFilter` buffers partial marker prefixes (≤160 chars), drops markers split across chunks, releases non-marker text, and **flushes** unterminated prefixes rather than swallowing real output. Wired at the `web_answer` node and `GraphExecutor.stream`; prompt-side invariant: the RAG prompt explicitly forbids inventing markers |
 | test_amap.py | `backend.tools._amap`, `graph.artifacts`, `graph.events` | Lat/lng parsing, WGS84→GCJ02 call shape, envelope validation incl. v4 numeric `errcode: 0`, credential-override protection in `amap_request_json`, `safe_amap_error` redaction, route parsing/bounds/polyline sampling, URI + artifact builders, travel-mode aliases, `ArtifactEvent` identity |
 | test_amap_proxy.py | `frontend.api.amap_proxy` | Server-side browser proxy. Browser-safe client config (no server key or security code leaks); disable-when-incomplete; path allowlist (traversal, double-slash, encoded traversal, leading space, wrong API version, backslashes); fixed restapi/webapi hosts; `jscode` always server-overridden; redirects off; query name/size bounds including discarded `jscode`; streamed response byte cap with forced close; `image/svg+xml` → `application/octet-stream`; stream errors wrapped as 502 without leaking detail |
@@ -232,7 +285,10 @@ The security-and-operations envelope. Every file here is requirement-traceable: 
 
 ## 10. Cross-cutting findings
 
-### 10.1 Environment blockers (verified)
+### 10.1 Historical environment blockers (superseded)
+
+The following was the original dependency-missing snapshot. It is not the
+current environment: later focused suites run successfully in `.venv`; see §0.
 
 1. `langchain_core` missing → `tests/conftest.py:7` kills collection of all 80 files.
 2. `pytest-timeout` missing → `addopts` in `pyproject.toml:47` fails pytest at argument parse.
@@ -242,22 +298,13 @@ The security-and-operations envelope. Every file here is requirement-traceable: 
 
 The working tree deletes the entire old layer — `src/backend/core/` (config, embeddings, graph_executor, nodes, retriever, state, web_search) and `src/backend/application/rag_service.py`. Checked across all 80 files: **zero references remain.** Every test was already repointed to the new locations (`backend.graph.*`, `backend.rag.*`, `backend.web_search.*`, `backend.sessions`, `backend.memory`, `backend.security`, `backend.application.{chat_service,turn_execution,session_lifecycle}`), and `tests/test_rag_application_service.py` was deleted in step with its subject. The only residue is stale `__pycache__/*.pyc` files, which pytest will not collect.
 
-### 10.3 Confirmed code bug — `calculate_datetime` is misclassified as read-only
+### 10.3 Fixed — `calculate_datetime` risk classification
 
-`src/backend/mcp/providers.py:445-452`, `_builtin_risk()`:
-
-```python
-if tool.name in {
-    "solve_math",
-    "compute_statistics",
-    "linear_algebra",
-    "number_theory",
-    "date_time",      # <-- never matches
-}:
-    return "execute"
-```
-
-The real tool name is `calculate_datetime` (`src/backend/tools/datetime_tool.py:79`, re-exported at `:234`). So the datetime tool is risk-classed `"read"` instead of `"execute"`. Verified by direct inspection of both files. **No test covers risk mapping for real builtins** — `test_tool_catalog_policy.py` uses only dummy echo/capture tools, and `test_agent_tools.py:160` asserts the tool's *name* but not its risk class. This is the one substantive defect found by reading the suite: a missing test, exposing a real misconfiguration in a security-relevant field.
+`_builtin_risk()` previously listed `date_time`, which never matched the real
+`calculate_datetime` tool name and incorrectly produced `risk_level="read"`.
+The resolver now uses `calculate_datetime`, and
+`test_datetime_tool_is_registered_with_execute_risk` verifies the real
+`BuiltinToolProvider.entries()` registration returns `risk_level="execute"`.
 
 ### 10.4 Document / metadata drift
 
@@ -317,7 +364,7 @@ Read fairly: the security and operations envelope is unusually disciplined.
 
 ---
 
-## Appendix — group sizes
+## Appendix — historical group sizes (before the later PDF suite and other additions)
 
 | Group | Files | Approx. Python |
 |---|---|---|

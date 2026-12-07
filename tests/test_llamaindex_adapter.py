@@ -257,9 +257,10 @@ def test_chroma_retriever_enhanced_tool_uses_provider_path(monkeypatch, isolated
     monkeypatch.setattr(chroma_module, "load_and_split_documents", fake_load_and_split)
     captured: dict[str, object] = {}
 
-    def fake_create_retriever_tool(retriever, name, description):
+    def fake_create_retriever_tool(retriever, name, description, **kwargs):
         captured["retriever"] = retriever
         captured["name"] = name
+        captured.update(kwargs)
         return "tool"
 
     monkeypatch.setattr(chroma_module, "create_retriever_tool", fake_create_retriever_tool)
@@ -267,6 +268,7 @@ def test_chroma_retriever_enhanced_tool_uses_provider_path(monkeypatch, isolated
     provider = ChromaRetriever(settings, chroma_cls=_FakeVectorstore)
     assert provider.as_tool() == "tool"
     assert captured["name"] == "retrieve_source_documents"
+    assert captured["response_format"] == "content_and_artifact"
     # The facade routes through provider.retrieve, not the raw vectorstore.
     facade = captured["retriever"]
     assert facade._get_relevant_documents("chunk")

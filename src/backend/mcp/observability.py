@@ -12,13 +12,14 @@ import asyncio
 import inspect
 import json
 import logging
-import re
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from threading import Lock
 from types import MappingProxyType
 from typing import Literal, Protocol
+
+from src.utils.redaction import redact_sensitive_text
 
 ObservationSignal = Literal[
     "authentication",
@@ -104,19 +105,6 @@ _VALID_OUTCOMES = frozenset(
 )
 _VALID_TRANSPORTS = frozenset({"http", "internal", "outbound_http", "outbound_stdio", "stdio"})
 _VALID_CATEGORIES = frozenset({"audit", "log", "metric", "trace"})
-
-_SECRET_ASSIGNMENT = re.compile(
-    r"(?i)\b(api[_ -]?key|authorization|bearer|access[_ -]?token|"
-    r"refresh[_ -]?token|client[_ -]?secret|password)\b"
-    r"(\s*[\"']?\s*[:=]\s*[\"']?|\s+)(?:bearer\s+)?[^\s,;\"'&]+"
-)
-_BEARER_VALUE = re.compile(r"(?i)\bbearer\s+[a-z0-9._~+/=-]+")
-_URL_CREDENTIALS = re.compile(r"(?i)(https?://)[^/@\s]+@")
-_SECRET_QUERY = re.compile(
-    r"(?i)([?&](?:api[_-]?key|access[_-]?token|refresh[_-]?token|"
-    r"client[_-]?secret|password)=)[^&#\s]+"
-)
-
 
 @dataclass(frozen=True, slots=True)
 class ObservationEvent:
@@ -465,11 +453,7 @@ def _redact_text(value: str, secrets: tuple[str, ...]) -> str:
     redacted = value
     for secret in secrets:
         redacted = redacted.replace(secret, "[REDACTED]")
-    redacted = _SECRET_ASSIGNMENT.sub(lambda match: f"{match.group(1)}=[REDACTED]", redacted)
-    redacted = _BEARER_VALUE.sub("Bearer [REDACTED]", redacted)
-    redacted = _URL_CREDENTIALS.sub(r"\1[REDACTED]@", redacted)
-    redacted = _SECRET_QUERY.sub(lambda match: f"{match.group(1)}[REDACTED]", redacted)
-    return redacted[:MAX_OBSERVATION_FIELD_CHARS]
+    return redact_sensitive_text(redacted)[:MAX_OBSERVATION_FIELD_CHARS]
 
 
 def _validate_field(name: str, value: str | None, *, required: bool) -> None:

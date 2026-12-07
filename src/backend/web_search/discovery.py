@@ -136,6 +136,8 @@ def discover_search_results_from_web(
     question: str,
     settings: Settings,
     provider: WebSearchProvider | None = None,
+    *,
+    deadline_at: float | None = None,
 ) -> list[RankedSearchResult]:
     """Search the web while retaining provider and semantic ranking signals."""
 
@@ -148,9 +150,14 @@ def discover_search_results_from_web(
         question,
         search_query,
     )
-    deadline_at = monotonic() + _positive_seconds(
+    provider_deadline_at = monotonic() + _positive_seconds(
         getattr(settings, "web_search_deadline_seconds", DEFAULT_SEARCH_DEADLINE_SECONDS),
         DEFAULT_SEARCH_DEADLINE_SECONDS,
+    )
+    # A graph-level wall-clock budget may only shorten the provider phase,
+    # never extend it. Direct callers retain the original provider deadline.
+    deadline_at = (
+        min(provider_deadline_at, deadline_at) if deadline_at is not None else provider_deadline_at
     )
 
     if provider is not None:

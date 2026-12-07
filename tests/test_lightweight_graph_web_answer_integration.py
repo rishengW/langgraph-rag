@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import sys
 from types import ModuleType, SimpleNamespace
 
@@ -71,32 +72,259 @@ def test_web_answer_fetches_state_urls_and_invokes_llm(monkeypatch, isolated_set
 
     assert result["messages"][0].content == "answer from direct web context"
     assert result["source_urls"] == ["https://a.test/page"]
-    assert calls["fetch"] == (
-        ["https://a.test/page"],
-        {
-            "timeout": 7,
-            "max_tokens_per_page": 321,
-            "cache_ttl_seconds": 11,
-            "max_concurrent_loads": 8,
-            "min_readable_chars": 200,
-            "min_readable_tokens": 50,
-            "relevance_query": "What changed?",
-            "js_fallback_enabled": False,
-            "js_fallback_domains": [
-                "baike.baidu.com",
-                "zhuanlan.zhihu.com",
-                "apps.microsoft.com",
-                "deepseek.net",
-            ],
-            "js_force_domains": [],
-            "js_retry_budget": 2,
-            "max_link_density": 0.5,
-            "min_content_words": 60,
-        },
-    )
+    fetch_urls, fetch_kwargs = calls["fetch"]
+    assert fetch_urls == ["https://a.test/page"]
+    assert fetch_kwargs.pop("deadline_at") == result["web_turn_deadline_at"]
+    assert fetch_kwargs.pop("http_max_retries") == 1
+    assert fetch_kwargs.pop("min_successful_pages") == 2
+    assert fetch_kwargs.pop("failure_cache_ttl_seconds") == 60
+    assert fetch_kwargs.pop("js_retry_on_load_failure") is False
+    assert fetch_kwargs.pop("proxy_url") == ""
+    assert fetch_kwargs.pop("reader_url") == ""
+    assert fetch_kwargs.pop("reader_api_key") == ""
+    assert fetch_kwargs.pop("proxy_fallback_only") is True
+    assert fetch_kwargs == {
+        "timeout": 7,
+        "max_tokens_per_page": 321,
+        "cache_ttl_seconds": 11,
+        "max_concurrent_loads": 8,
+        "min_readable_chars": 200,
+        "min_readable_tokens": 50,
+        "relevance_query": "What changed?",
+        "js_fallback_enabled": False,
+        "js_fallback_domains": [
+            "baike.baidu.com",
+            "zhuanlan.zhihu.com",
+            "apps.microsoft.com",
+            "deepseek.net",
+        ],
+        "js_force_domains": [],
+        "js_retry_budget": 2,
+        "max_link_density": 0.5,
+        "min_content_words": 60,
+    }
     assert calls["prompt"] == ("What changed?", pages)
     assert calls["llm"][1][0].content == "assembled prompt"
     assert calls["llm"][2] == 1
+
+
+def test_web_answer_forwards_only_administrator_configured_proxy(monkeypatch, isolated_settings):
+    proxy = "http://user:proxy-secret@127.0.0.1:7890"
+    settings = isolated_settings(source_urls=[], web_search_proxy_url=proxy)
+    captured = {}
+
+    def fake_fetch_pages(_urls, **kwargs):
+        captured.update(kwargs)
+        return [
+            SimpleNamespace(
+                url="https://a.test/page",
+                title="A",
+                text=_readable_text(),
+            )
+        ]
+
+    _install_lightweight_web_modules(monkeypatch, fake_fetch_pages, lambda *_args: "prompt")
+    monkeypatch.setattr(web_answer_module, "new_chat_model", lambda _settings: "fake-model")
+    monkeypatch.setattr(
+        web_answer_module,
+        "invoke_with_retry",
+        lambda _model, _payload, max_retries: AIMessage(content="grounded"),
+    )
+
+    result = web_answer_module.web_answer_factory(settings)(
+        {
+            "messages": [HumanMessage(content="Question")],
+            "source_urls": ["https://a.test/page"],
+        }
+    )
+
+    assert result["web_answer_no_readable_content"] is False
+    assert captured["proxy_url"] == proxy
+    assert captured["reader_url"] == ""
+    assert captured["reader_api_key"] == ""
+    assert captured["proxy_fallback_only"] is True
+    assert captured["min_successful_pages"] == 2
+    assert captured["failure_cache_ttl_seconds"] == 60
+
+
+def test_cross_encoder_admits_lexical_edge_candidate(monkeypatch, isolated_settings):
+    settings = isolated_settings(
+        rerank_strategy="cross_encoder",
+        web_search_cross_encoder_min_score=0.6,
+    )
+    page = SimpleNamespace(
+        url="https://example.test/trump-latest",
+        title="Trump latest China visit",
+        text="Donald Trump made a state visit to China in November 2026 and met officials in Beijing.",
+    )
+    monkeypatch.setattr(
+        web_answer_module,
+        "_cross_encoder_relevance_scores",
+        lambda _question, pages, _settings: [0.82] if pages else None,
+    )
+
+    result = web_answer_module._review_edge_candidates_by_cross_encoder(
+        [page], [], "Trump latest visit to China", settings
+    )
+
+    assert result == [page]
+
+
+def test_cross_encoder_does_not_admit_unrelated_or_low_score_page(
+    monkeypatch, isolated_settings
+):
+    settings = isolated_settings(
+        rerank_strategy="cross_encoder",
+        web_search_cross_encoder_min_score=0.6,
+    )
+    unrelated = SimpleNamespace(
+        url="https://example.test/cooking",
+        title="Cooking guide",
+        text="Recipes for pasta and soup.",
+    )
+    low_score = SimpleNamespace(
+        url="https://example.test/trump-latest",
+        title="Trump latest China visit",
+        text="Donald Trump made a state visit to China in November 2026.",
+    )
+
+    monkeypatch.setattr(
+        web_answer_module,
+        "_cross_encoder_relevance_scores",
+        lambda _question, pages, _settings: [0.2] if pages else None,
+    )
+
+    assert web_answer_module._review_edge_candidates_by_cross_encoder(
+        [unrelated], [], "Trump latest visit to China", settings
+    ) == []
+    assert web_answer_module._review_edge_candidates_by_cross_encoder(
+        [low_score], [], "Trump latest visit to China", settings
+    ) == []
+
+
+def test_cross_encoder_review_fails_closed_and_skips_missing_hard_evidence(
+    monkeypatch, isolated_settings
+):
+    settings = isolated_settings(rerank_strategy="cross_encoder")
+    page = SimpleNamespace(
+        url="https://example.test/trump-latest",
+        title="Trump latest China visit",
+        text="Donald Trump made a state visit to China in November 2026.",
+    )
+    monkeypatch.setattr(
+        web_answer_module,
+        "_cross_encoder_relevance_scores",
+        lambda *_args: None,
+    )
+
+    assert web_answer_module._review_edge_candidates_by_cross_encoder(
+        [page], [], "Trump latest visit to China", settings
+    ) == []
+
+    calls = []
+    monkeypatch.setattr(
+        web_answer_module,
+        "_cross_encoder_relevance_scores",
+        lambda *_args: calls.append(1) or [0.9],
+    )
+    assert web_answer_module._review_edge_candidates_by_cross_encoder(
+        [page], [], "Trump latest visit to China 2025", settings
+    ) == []
+    assert calls == []
+
+
+def test_edge_review_uses_bm25_and_cross_encoder_fusion(monkeypatch, isolated_settings):
+    settings = isolated_settings(
+        rerank_strategy="cross_encoder",
+        web_search_cross_encoder_min_score=0.6,
+        web_search_bm25_cross_encoder_weight=0.75,
+    )
+    page = SimpleNamespace(
+        url="https://example.test/trump-latest",
+        title="Trump latest China visit",
+        text="Donald Trump made a state visit to China in November 2026 and met officials in Beijing.",
+    )
+    monkeypatch.setattr(
+        web_answer_module,
+        "_cross_encoder_relevance_scores",
+        lambda _question, pages, _settings: [0.7] if pages else None,
+    )
+
+    result = web_answer_module._review_edge_candidates_by_cross_encoder(
+        [page], [], "Trump latest visit to China", settings
+    )
+
+    assert result == [page]
+
+
+def test_edge_review_logs_individual_score_components(
+    monkeypatch, isolated_settings, caplog
+):
+    caplog.set_level(logging.INFO, logger="src.backend.graph.nodes.web_answer")
+    settings = isolated_settings(
+        rerank_strategy="cross_encoder",
+        web_search_cross_encoder_min_score=0.6,
+        web_search_bm25_cross_encoder_weight=0.75,
+    )
+    page = SimpleNamespace(
+        url="https://example.test/trump-latest",
+        title="Trump latest China visit",
+        text="Donald Trump made a state visit to China in November 2026 and met officials in Beijing.",
+    )
+    monkeypatch.setattr(
+        web_answer_module,
+        "_cross_encoder_relevance_scores",
+        lambda _question, pages, _settings: [0.82] if pages else None,
+    )
+
+    web_answer_module._review_edge_candidates_by_cross_encoder(
+        [page], [], "Trump latest visit to China", settings
+    )
+
+    assert (
+        "Edge relevance score: thread_id=unknown request_id=unknown "
+        "url=https://example.test/trump-latest"
+    ) in caplog.text
+    assert "bm25_raw=" in caplog.text
+    assert "bm25_norm=" in caplog.text
+    assert "cross_encoder_raw=0.8200" in caplog.text
+    assert "fused=" in caplog.text
+    assert "admitted=true" in caplog.text
+
+
+def test_web_answer_preserves_deadline_for_expanded_attempt(monkeypatch, isolated_settings):
+    settings = isolated_settings(source_urls=[])
+    deadlines = []
+
+    def fake_fetch_pages(_urls, **kwargs):
+        deadlines.append(kwargs["deadline_at"])
+        return []
+
+    _install_lightweight_web_modules(monkeypatch, fake_fetch_pages, lambda *_args: "prompt")
+    monkeypatch.setattr(web_answer_module, "new_chat_model", lambda _settings: "fake-model")
+    node = web_answer_module.web_answer_factory(settings)
+    state = {
+        "messages": [HumanMessage(content="Question")],
+        "source_urls": ["https://a.test/page"],
+        "web_turn_deadline_at": 1_800_000_000.0,
+        "web_answer_attempts": 0,
+    }
+
+    first = node(state)
+    second = node({**state, **first, "web_answer_attempts": 1})
+
+    assert deadlines == [1_800_000_000.0, 1_800_000_000.0]
+    assert second["web_turn_deadline_at"] == 1_800_000_000.0
+
+
+def test_web_turn_budget_node_starts_a_new_budget_per_invocation(isolated_settings):
+    node = graph_nodes.web_turn_budget_node(isolated_settings(web_search_total_deadline_seconds=60))
+
+    first = node({})["web_turn_deadline_at"]
+    second = node({})["web_turn_deadline_at"]
+
+    assert 0 <= second - first < 60
+    assert 0 < second - __import__("time").time() <= 60
 
 
 def test_web_answer_removes_near_duplicate_syndicated_pages(
@@ -1164,3 +1392,105 @@ def test_web_answer_keeps_listing_pages_when_structure_filtering_is_off(
     )
 
     assert result["source_urls"] == [listing.url]
+
+
+def _stub_deterministic_gates(monkeypatch) -> None:
+    """Bypass the readability/structure/relevance gates for rerank-only tests."""
+
+    monkeypatch.setattr(
+        web_answer_module, "_dedupe_near_duplicate_pages", lambda pages: (list(pages), [])
+    )
+    monkeypatch.setattr(
+        web_answer_module,
+        "_rank_pages_by_publication_date",
+        lambda pages, question: (list(pages), []),
+    )
+    monkeypatch.setattr(
+        web_answer_module, "_rescue_by_provider_metadata", lambda c, a, q, s: list(a)
+    )
+    monkeypatch.setattr(
+        web_answer_module, "_rescue_semantically_relevant_pages", lambda c, a, q, s: list(a)
+    )
+    monkeypatch.setattr(web_answer_module, "_missing_year_evidence", lambda pages, q: [])
+
+
+def test_web_answer_reranks_admitted_pages_by_cross_encoder(monkeypatch, isolated_settings):
+    # The lightweight graph must honour RERANK_STRATEGY instead of ignoring it.
+    # Reordering is the only effect: every admitted page stays in the prompt.
+    settings = isolated_settings(
+        rerank_strategy="cross_encoder",
+        rerank_model="qwen3.7-text-rerank",
+        page_load_timeout=7,
+    )
+    low = SimpleNamespace(url="https://a.test/low", title="Low", text=_readable_text())
+    high = SimpleNamespace(url="https://a.test/high", title="High", text=_readable_text())
+    captured: dict[str, object] = {}
+
+    def fake_build_prompt(question, resolved_pages):
+        captured["pages"] = list(resolved_pages)
+        return "assembled prompt"
+
+    _install_lightweight_web_modules(monkeypatch, lambda urls, **kwargs: [low, high], fake_build_prompt)
+    _stub_deterministic_gates(monkeypatch)
+    monkeypatch.setattr(web_answer_module, "new_chat_model", lambda _settings: "fake-model")
+    monkeypatch.setattr(
+        web_answer_module,
+        "invoke_with_retry",
+        lambda *_args, **_kwargs: AIMessage(content="grounded answer"),
+    )
+    # Score the second page highest so the assertion proves the ranking applied.
+    # Pages arrive [low, high]; the reranked order must become [high, low].
+    monkeypatch.setattr(
+        "src.backend.graph.nodes.common._rerank_scores",
+        lambda question, texts, settings: [0.1, 0.9],
+    )
+
+    node = web_answer_module.web_answer_factory(settings)
+    result = node(
+        {
+            "messages": [HumanMessage(content="source detail")],
+            "source_urls": [low.url, high.url],
+        }
+    )
+
+    assert [page.url for page in captured["pages"]] == [high.url, low.url]
+    # Ordering must never drop evidence.
+    assert sorted(result["source_urls"]) == sorted([low.url, high.url])
+
+
+def test_web_answer_keeps_order_when_rerank_fails(monkeypatch, isolated_settings):
+    settings = isolated_settings(rerank_strategy="cross_encoder", page_load_timeout=7)
+    first = SimpleNamespace(url="https://a.test/1", title="One", text=_readable_text())
+    second = SimpleNamespace(url="https://a.test/2", title="Two", text=_readable_text())
+    captured: dict[str, object] = {}
+
+    def fake_build_prompt(question, resolved_pages):
+        captured["pages"] = list(resolved_pages)
+        return "assembled prompt"
+
+    _install_lightweight_web_modules(
+        monkeypatch, lambda urls, **kwargs: [first, second], fake_build_prompt
+    )
+    _stub_deterministic_gates(monkeypatch)
+    monkeypatch.setattr(web_answer_module, "new_chat_model", lambda _settings: "fake-model")
+    monkeypatch.setattr(
+        web_answer_module,
+        "invoke_with_retry",
+        lambda *_args, **_kwargs: AIMessage(content="grounded answer"),
+    )
+
+    def boom(question, texts, settings):
+        raise RuntimeError("rerank provider down")
+
+    monkeypatch.setattr("src.backend.graph.nodes.common._rerank_scores", boom)
+
+    node = web_answer_module.web_answer_factory(settings)
+    node(
+        {
+            "messages": [HumanMessage(content="source detail")],
+            "source_urls": [first.url, second.url],
+        }
+    )
+
+    # A rerank failure must degrade to the incoming order, never to fewer pages.
+    assert [page.url for page in captured["pages"]] == [first.url, second.url]

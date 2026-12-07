@@ -15,9 +15,18 @@ from typing import Any, TypeVar
 
 from requests.exceptions import RequestException
 
+from src.backend.security import charge_usage
+from src.errors import QuotaExceededError
+
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
+
+
+def _charge_actual_retry() -> None:
+    """Charge only a retry whose next attempt is about to run."""
+
+    charge_usage(retries=1)
 
 RETRYABLE_HTTP_STATUSES = {
     HTTPStatus.TOO_MANY_REQUESTS,
@@ -64,6 +73,8 @@ def invoke_with_retry(
     max_retries = max(1, max_retries)
 
     for attempt in range(max_retries):
+        if attempt:
+            _charge_actual_retry()
         try:
             return chain.invoke(input_data)
         except (OSError, ConnectionError, TimeoutError, RequestException, ssl.SSLError) as exc:
@@ -106,8 +117,14 @@ def call_with_retry(
     retryable = retryable or is_retryable_connection_error
 
     for attempt in range(max_retries):
+        if attempt:
+            _charge_actual_retry()
         try:
             return operation()
+        except QuotaExceededError:
+            # A rejected retry reservation means no further provider attempt is
+            # allowed; it is not a transient provider failure to swallow.
+            raise
         except Exception as exc:
             last_error = exc
             if not retryable(exc):
@@ -144,6 +161,8 @@ def dashscope_call_with_retry(
     max_retries = max(1, max_retries)
 
     for attempt in range(max_retries):
+        if attempt:
+            _charge_actual_retry()
         try:
             response = client.call(**kwargs)
             if response.status_code == HTTPStatus.OK:

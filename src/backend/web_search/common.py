@@ -770,8 +770,7 @@ def _quantity_context_matches_query(
             context,
         )
         operating_scope = re.search(
-            r"(?:运营|已开通|开通运营|投入运营|运营中|"
-            r"operational|in\s+operation)",
+            r"(?:运营|已开通|开通运营|投入运营|运营中|" r"operational|in\s+operation)",
             context,
             re.I,
         )
@@ -823,6 +822,8 @@ GENERIC_QUERY_TERMS = frozenset(
         "guide",
         "info",
         "information",
+        "llm",
+        "llms",
         "model",
         "models",
         "news",
@@ -864,8 +865,76 @@ GENERIC_QUERY_TERMS = frozenset(
         "win",
         "wins",
         "world",
+        # Chinese recency/model-category bigrams are intent words, not extra
+        # named entities. Requiring their literal presence rejects English
+        # pages that answer a Chinese latest-model question perfectly well.
+        "最新",
+        "新的",
+        "新大",
+        "大模",
+        "模型",
     }
 )
+
+# Fixed cross-language aliases are matching evidence only; they never bypass
+# requested-year, quantity, quoted-title, or other hard evidence constraints.
+_CROSS_LANGUAGE_TERM_ALIASES = {
+    "智谱": ("zhipu", "z.ai"),
+    "最新": ("latest", "newest", "current"),
+    "新的": ("new", "latest", "newest"),
+    "新大": ("new", "latest", "newest"),
+    "大模": ("large language model", "llm"),
+    "模型": ("model",),
+    # 发布/时间
+    "发布": ("release", "released", "launch", "launched", "announce", "announced"),
+    "上线": ("launch", "launched", "release", "available"),
+    "推出": ("launch", "launched", "release", "introduce", "introduced"),
+    # 价格
+    "价格": ("price", "pricing", "cost"),
+    "售价": ("price", "pricing", "cost"),
+    "免费": ("free",),
+    "付费": ("paid", "pricing", "cost", "subscription"),
+    "收费": ("pricing", "cost", "subscription", "paid"),
+    # 内容类型
+    "新闻": ("news", "announcement", "announced"),
+    "消息": ("news", "announcement", "announced"),
+    "公告": ("announcement", "announced", "notice"),
+    "文档": ("documentation", "docs", "guide"),
+    "教程": ("tutorial", "guide", "how to", "how-to"),
+    "指南": ("guide", "guideline", "how to", "how-to"),
+    "评测": ("review", "benchmark", "evaluation"),
+    "测评": ("review", "benchmark", "evaluation"),
+    "对比": ("comparison", "compare", "vs", "versus"),
+    "比较": ("comparison", "compare", "vs", "versus"),
+    # 属性
+    "性能": ("performance", "benchmark"),
+    "开源": ("open source", "open-source"),
+    "兼容": ("compatible", "compatibility"),
+    "支持": ("support", "supported"),
+    "下载": ("download",),
+    "安装": ("install", "installation"),
+    "版本": ("version", "release"),
+    # 位置/时间
+    "地址": ("address", "location"),
+    "位置": ("location", "where", "address"),
+    "时间": ("date", "time", "when"),
+    "日期": ("date", "when"),
+    # 官方
+    "官网": ("official", "official site"),
+    "官方": ("official",),
+    # 天气
+    "天气": ("weather", "forecast"),
+    "气温": ("temperature",),
+    "温度": ("temperature",),
+}
+
+
+def _term_matches_text(term: str, normalized_text: str) -> bool:
+    if term in normalized_text:
+        return True
+    return any(alias in normalized_text for alias in _CROSS_LANGUAGE_TERM_ALIASES.get(term, ()))
+
+
 # A match only counts as "on topic" when the result shares a meaningful share
 # of the distinctive query terms. Matching a single generic word is not enough.
 TEXT_RELEVANCE_MIN_COVERAGE = 0.34
@@ -942,16 +1011,47 @@ def text_relevance_delta(text: str, query: str) -> int:
     if total_weight <= 0:
         return 0
 
+    # A Latin-alphabet named entity in the query (e.g. "deepseek") must appear
+    # in the text. Cross-language aliases like "最新"→"latest" must not rescue a
+    # page that is about a completely different product or company.
+    latin_entities = {
+        term
+        for term in query_terms
+        if re.match(r"^[a-zA-Z]", term) and term not in GENERIC_QUERY_TERMS
+    }
+    if latin_entities and not any(_term_matches_text(term, normalized) for term in latin_entities):
+        return -TEXT_RELEVANCE_MISS_PENALTY
+
     # Multi-entity conjunction: a page must cover at least two distinct named
-    # entities when the query asks about a relationship between them.
-    distinctive_terms = {term for term in query_terms if _term_weight(term, acronyms) >= 1.0}
+    # entities when the query asks about a relationship between them. Only
+    # Latin-alphabet terms count as entities here; CJK bigrams like "么是" are
+    # tokenizer artefacts, not separate subjects, and must not trigger the guard.
+    distinctive_terms = {
+        term
+        for term in query_terms
+        if _term_weight(term, acronyms) >= 1.0 and re.match(r"^[a-zA-Z]", term)
+    }
     if len(distinctive_terms) >= MULTI_ENTITY_MIN_MATCHES:
-        matched_distinctive = sum(1 for term in distinctive_terms if term in normalized)
+        matched_distinctive = sum(
+            1 for term in distinctive_terms if _term_matches_text(term, normalized)
+        )
         if matched_distinctive < MULTI_ENTITY_MIN_MATCHES:
             return -TEXT_RELEVANCE_MISS_PENALTY
 
-    matched_weight = sum(_term_weight(term, acronyms) for term in query_terms if term in normalized)
+    matched_weight = sum(
+        _term_weight(term, acronyms) for term in query_terms if _term_matches_text(term, normalized)
+    )
     coverage = matched_weight / total_weight
+
+    # Cross-language aliases are a stronger signal than raw CJK bigrams. When an
+    # alias matched, neighbouring bigram noise (e.g. "么是" in "什么是发布")
+    # must not dilute the coverage below the relevance bar.
+    alias_matched = any(
+        term in _CROSS_LANGUAGE_TERM_ALIASES and _term_matches_text(term, normalized)
+        for term in query_terms
+    )
+    if alias_matched:
+        coverage = max(coverage, TEXT_RELEVANCE_MIN_COVERAGE + 0.01)
 
     if coverage < TEXT_RELEVANCE_MIN_COVERAGE:
         # Below the bar: either nothing matched or only generic filler did.

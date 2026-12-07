@@ -360,6 +360,48 @@ def test_policy_sync_pipeline_preserves_basetool_redacts_bounds_and_audits():
     assert metrics.snapshot().calls_by_outcome == {"success": 1}
 
 
+def test_policy_redacts_prefixed_secret_assignments_and_json_values():
+    pipeline = ToolExecutionPipeline()
+    try:
+        values = [
+            "DASHSCOPE_API_KEY=fake-secret-123",
+            '{"DASHSCOPE_API_KEY": "fake-secret-123"}',
+            "{'client_secret': 'secret with spaces'}",
+            "Authorization: Bearer fake-secret-123",
+        ]
+        for value in values:
+            redacted = pipeline._redact(value)
+            assert "fake-secret-123" not in redacted
+            assert "secret with spaces" not in redacted
+            assert "[REDACTED]" in redacted
+
+        assert pipeline._redact('{"DASHSCOPE_API_KEY": "fake-secret-123"}') == (
+            '{"DASHSCOPE_API_KEY": "[REDACTED]"}'
+        )
+        assert pipeline._redact("token_count=123") == "token_count=123"
+        assert pipeline._redact("secretary=123") == "secretary=123"
+    finally:
+        pipeline.close()
+
+
+def test_policy_structurally_redacts_prefixed_nested_keys():
+    pipeline = ToolExecutionPipeline()
+    try:
+        result = pipeline._bound_and_redact(
+            {
+                "DASHSCOPE_API_KEY": "fake-secret-123",
+                "nested": {"OPENAI_API_KEY": "another-secret-123"},
+                "ordinary": "safe",
+            },
+            response_format="content",
+        )
+        assert result["DASHSCOPE_API_KEY"] == "[REDACTED]"
+        assert result["nested"]["OPENAI_API_KEY"] == "[REDACTED]"
+        assert result["ordinary"] == "safe"
+    finally:
+        pipeline.close()
+
+
 def test_policy_authorizes_before_validation_and_sanitizes_denial():
     events = []
     policy = ToolPolicy(

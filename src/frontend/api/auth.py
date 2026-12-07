@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import os
+import time
 
 from fastapi import HTTPException, Request, status
 
@@ -26,6 +28,44 @@ def _configured_principal(request: Request) -> Principal:
 
 
 _PROTECTED_ENVIRONMENTS = frozenset({"production", "staging"})
+UI_AUTH_COOKIE_NAME = "chat_ui_auth"
+UI_AUTH_MAX_AGE_SECONDS = 8 * 60 * 60
+_UI_AUTH_PURPOSE = b"langgraph-rag-chat-ui-v1"
+
+
+def build_ui_auth_token(expected_key: str, *, now: int | None = None) -> str:
+    """Create a short-lived signed UI token without storing the API key in it."""
+
+    expiry = int(time.time() if now is None else now) + UI_AUTH_MAX_AGE_SECONDS
+    payload = str(expiry).encode("ascii")
+    signature = hmac.new(expected_key.encode("utf-8"), _UI_AUTH_PURPOSE + payload, hashlib.sha256)
+    return f"{expiry}.{signature.hexdigest()}"
+
+
+def is_valid_ui_auth_token(token: str, expected_key: str, *, now: int | None = None) -> bool:
+    """Validate expiry and signature using constant-time secret comparison."""
+
+    if not token or not expected_key:
+        return False
+    expiry_text, separator, supplied_signature = token.partition(".")
+    if not separator or not expiry_text.isdigit():
+        return False
+    expiry = int(expiry_text)
+    current = int(time.time() if now is None else now)
+    if expiry < current:
+        return False
+    payload = expiry_text.encode("ascii")
+    expected = hmac.new(expected_key.encode("utf-8"), _UI_AUTH_PURPOSE + payload, hashlib.sha256)
+    return hmac.compare_digest(supplied_signature, expected.hexdigest())
+
+
+def ui_auth_cookie_is_secure() -> bool:
+    """Use Secure cookies outside local development/testing."""
+
+    try:
+        return active_environment() in _PROTECTED_ENVIRONMENTS
+    except UnknownEnvironmentError:
+        return True
 
 
 def require_principal(request: Request) -> Principal:
@@ -57,19 +97,30 @@ def require_principal(request: Request) -> Principal:
             )
         return _configured_principal(request)
     header = request.headers.get("Authorization", "")
-    scheme, _, supplied_key = header.partition(" ")
-    is_valid = (
-        scheme.lower() == "bearer"
-        and bool(supplied_key)
-        and hmac.compare_digest(supplied_key.strip(), expected_key)
-    )
-    if not is_valid:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Missing or invalid API key.",
-            headers={"WWW-Authenticate": "Bearer"},
+    if header:
+        scheme, _, supplied_key = header.partition(" ")
+        is_valid = (
+            scheme.lower() == "bearer"
+            and bool(supplied_key)
+            and hmac.compare_digest(supplied_key.strip(), expected_key)
         )
-    return _configured_principal(request)
+        if not is_valid:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Missing or invalid API key.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        return _configured_principal(request)
+
+    # Browser login uses a signed, expiring HttpOnly cookie. A malformed or
+    # expired cookie follows the same non-disclosing 401 path as a bad bearer.
+    if is_valid_ui_auth_token(request.cookies.get(UI_AUTH_COOKIE_NAME, ""), expected_key):
+        return _configured_principal(request)
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Missing or invalid API key.",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
 
 
 def require_api_key(request: Request) -> None:
@@ -86,4 +137,13 @@ def require_admin_api_key(request: Request) -> Principal:
     return require_principal(request)
 
 
-__all__ = ["require_admin_api_key", "require_api_key", "require_principal"]
+__all__ = [
+    "UI_AUTH_COOKIE_NAME",
+    "UI_AUTH_MAX_AGE_SECONDS",
+    "build_ui_auth_token",
+    "is_valid_ui_auth_token",
+    "require_admin_api_key",
+    "require_api_key",
+    "require_principal",
+    "ui_auth_cookie_is_secure",
+]

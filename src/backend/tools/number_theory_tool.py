@@ -17,6 +17,8 @@ _OPERATIONS = (
     "next_prime",
     "to_base",
 )
+MAX_NUMBER_BITS = 512
+MAX_FACTORIZATION_BITS = 256
 
 
 class NumberTheoryInput(BaseModel):
@@ -99,6 +101,9 @@ def number_theory(
 
     try:
         n = int(number)
+        _validate_number_bits(n, MAX_NUMBER_BITS)
+        if op in {"factorize", "prime_factors"} and n.bit_length() > MAX_FACTORIZATION_BITS:
+            raise _NumberError(f"{op} is limited to {MAX_FACTORIZATION_BITS}-bit integers.")
         if op == "factorize":
             return _do_factorize(sympy, n)
         if op == "prime_factors":
@@ -123,6 +128,11 @@ class _NumberError(Exception):
     """Internal error with a user-readable message."""
 
 
+def _validate_number_bits(value: int, maximum: int) -> None:
+    if value.bit_length() > maximum:
+        raise _NumberError(f"integer input is limited to {maximum} bits.")
+
+
 def _do_factorize(sympy: Any, n: int) -> str:
     if n in (0, 1, -1):
         return f"{n} has no prime factorization."
@@ -136,7 +146,9 @@ def _do_factorize(sympy: Any, n: int) -> str:
 def _do_pair(sympy: Any, op: str, a: int, b: int | None) -> str:
     if b is None:
         raise _NumberError(f"{op} requires second_number.")
-    result = sympy.gcd(a, int(b)) if op == "gcd" else sympy.lcm(a, int(b))
+    second = int(b)
+    _validate_number_bits(second, MAX_NUMBER_BITS)
+    result = sympy.gcd(a, second) if op == "gcd" else sympy.lcm(a, second)
     return f"{op}({a}, {b}) = {result}"
 
 

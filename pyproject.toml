@@ -34,6 +34,7 @@ dependencies = [
     "python-dotenv==1.2.2",
     "PyYAML==6.0.3",
     "requests==2.34.2",
+    "reportlab==4.4.9",
     "sympy==1.14.0",
     "typing-extensions==4.15.0",
     "yfinance==1.4.1",

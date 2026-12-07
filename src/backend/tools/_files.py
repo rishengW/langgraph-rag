@@ -70,11 +70,18 @@ def resolve_safe_path(
     if not resolved.is_file():
         raise FileAccessError(f"not a file: {text!r}.")
 
-    if expected_suffixes and resolved.suffix.lower() not in expected_suffixes:
-        allowed = ", ".join(expected_suffixes)
-        raise FileAccessError(
-            f"unsupported file type {resolved.suffix!r}; expected one of: {allowed}."
-        )
+    if expected_suffixes:
+        normalized_name = resolved.name.lower()
+        # Compare the full filename so compound suffixes such as .env.example
+        # work. Path.suffix would only see the final ".example" component.
+        if not any(
+            suffix and normalized_name.endswith(suffix.lower())
+            for suffix in expected_suffixes
+        ):
+            allowed = ", ".join(expected_suffixes)
+            raise FileAccessError(
+                f"unsupported file type {resolved.suffix!r}; expected one of: {allowed}."
+            )
 
     size = resolved.stat().st_size
     if size > max_bytes:

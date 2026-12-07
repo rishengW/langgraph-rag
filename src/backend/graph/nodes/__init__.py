@@ -38,7 +38,7 @@ from .search_queries import (
     WEB_SEARCH_MAX_QUERIES,
     search_queries_factory,
 )
-from .web_answer import web_answer_factory
+from .web_answer import web_answer_factory, web_turn_budget_node
 
 __all__ = [
     "DECOMPOSE_MAX_SUBQUESTIONS",
@@ -78,4 +78,5 @@ __all__ = [
     "search_queries_factory",
     "validate_citations",
     "web_answer_factory",
+    "web_turn_budget_node",
 ]

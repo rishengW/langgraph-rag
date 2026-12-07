@@ -21,7 +21,7 @@ A restart must recover session metadata/checkpoints and existing Chroma collecti
 
 Expose only the required internal ingress through a reverse proxy or service mesh. Production HTTP APIs must have trusted authentication.
 
-Source URLs are HTTPS-only and every pre-invocation DNS result must be public; however, the current legacy loaders cannot pin those validated addresses to later connections or independently enforce this policy on every redirect. Do not claim outbound-fetch DNS-rebinding resistance. Keep restricted egress or an allowlisting proxy in front of source fetches until connection-boundary address pinning and redirect validation replace that gap.
+Source loaders accept public HTTP(S) destinations only; private, loopback, link-local, metadata, credential-bearing, and malformed destinations are refused. The shared requests-based session validates DNS answers before every send, including each redirect, and checks the connected socket peer against those approved addresses before exposing the response. This provides DNS-rebinding protection for the HTTP, HTML, and PDF loader paths. The optional Playwright loader independently validates browser navigations and HTTP(S) subresources through its routing hook; it does not expose the same socket-peer check, so browser egress must remain restricted. Private-source fetching is not currently supported.
 
 Permit egress only to configured LLM, embedding, search, and approved source endpoints. Never expose SQLite, Chroma files, uploads, secrets, or dependency diagnostics without the administrative authentication boundary.
 
@@ -50,7 +50,7 @@ The current chat composition root intentionally provides no shared-state registr
 
 - Verify worker and replica count is exactly one.
 - Verify the persistent volume is mounted, writable by only the service identity, and included in backup/restore tests.
-- Account for the documented legacy-fetcher DNS/redirect pinning gap with restricted egress.
+- Keep source egress restricted to approved endpoints. Confirm the requests-based loaders retain per-redirect DNS and connected-peer validation; retain restricted browser egress because Playwright uses navigation/subresource checks rather than the same socket-peer check.
 - Verify liveness, readiness, graceful termination, restart recovery, and disk-capacity alerts.
 - Record backup, restore, rollback, key-rotation, and maintenance procedures.
 

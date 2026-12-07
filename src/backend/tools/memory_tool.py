@@ -110,8 +110,17 @@ class ForgetMemoryInput(BaseModel):
         min_length=1,
         max_length=MAX_QUERY_CHARS,
         description=(
-            "Keywords selecting the memories to delete when no memory_id is "
-            "known. Deletes at most 10 per call."
+            "Distinctive keywords selecting memories to delete when no "
+            "memory_id is known. All terms must match; ambiguous multi-record "
+            "matches are refused unless allow_multiple is explicitly enabled."
+        ),
+    )
+    allow_multiple: bool = Field(
+        default=False,
+        description=(
+            "Delete every match (maximum 10) only after the user has explicitly "
+            "confirmed the complete set returned by recall_memory. Never enable "
+            "this merely because a previous call was refused."
         ),
     )
 
@@ -208,6 +217,7 @@ def build_forget_memory_tool(
     def _run_forget(
         memory_id: str | None = None,
         query: str | None = None,
+        allow_multiple: bool = False,
         config: RunnableConfig = None,  # type: ignore[assignment]
     ) -> str:
         thread_id = thread_id_from_config(config)
@@ -221,6 +231,7 @@ def build_forget_memory_tool(
                 memory_id=memory_id,
                 query=query,
                 thread_id=thread_id,
+                allow_multiple=allow_multiple,
             ),
         )
 
@@ -228,8 +239,9 @@ def build_forget_memory_tool(
         func=_run_forget,
         name="forget_memory",
         description=(
-            "Delete stored memories, by id or by keyword. Call this when the "
-            "user asks you to forget something about them."
+            "Delete stored memories by id, or by distinctive keyword when one "
+            "record matches. Multiple matches are refused unless the user has "
+            "explicitly confirmed the full set and allow_multiple=true."
         ),
         args_schema=ForgetMemoryInput,
     )

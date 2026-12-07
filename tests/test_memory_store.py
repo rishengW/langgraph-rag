@@ -24,6 +24,7 @@ from src.backend.memory.serialization import (
 from src.backend.memory.store import (
     MemoryPathError,
     MemoryStore,
+    MemoryStoreError,
     get_memory_store,
     in_scope_records,
     reset_store_cache,
@@ -299,7 +300,7 @@ def test_unknown_keys_are_dropped_and_not_written_back():
 
 
 @pytest.mark.parametrize("version", [2, 99, None, "1", 1.5, True, 0, -3])
-def test_unreadable_version_yields_no_records(version):
+def test_unreadable_version_is_rejected_instead_of_downgraded(version):
     raw = json.dumps(
         {
             "version": version,
@@ -308,11 +309,11 @@ def test_unreadable_version_yields_no_records(version):
         }
     )
 
-    parsed, warnings = parse_document(raw, fallback_updated_at=TS)
+    with pytest.raises(CorruptDocumentError) as error:
+        parse_document(raw, fallback_updated_at=TS)
 
-    assert parsed.records == ()
-    assert len(warnings) == 1
-    assert str(SCHEMA_VERSION) in warnings[0]
+    assert str(SCHEMA_VERSION) in str(error.value)
+    assert "refusing to read or replace" in str(error.value)
 
 
 def test_records_not_a_list_yields_no_records():
@@ -455,6 +456,69 @@ def test_repeated_corrupt_quarantine_does_not_collide(tmp_path):
         assert store.read() == ()
 
     assert len(list(tmp_path.glob("long_term_memory.json.corrupt-*"))) == 3
+
+
+def test_future_version_is_preserved_before_new_writes(tmp_path):
+    store = make_store(tmp_path)
+    future_document = {
+        "version": SCHEMA_VERSION + 1,
+        "updated_at": TS,
+        "records": [
+            {
+                "id": "a" * 32,
+                "scope": "global",
+                "content": "future data that must survive",
+                "category": "fact",
+                "tags": [],
+                "created_at": TS,
+                "updated_at": TS,
+                "last_recalled_at": None,
+            }
+        ],
+    }
+    original = json.dumps(future_document, ensure_ascii=False, indent=2) + "\n"
+    store.path.parent.mkdir(parents=True, exist_ok=True)
+    store.path.write_text(original, encoding="utf-8")
+
+    assert store.read() == ()
+    assert not store.path.exists()
+    quarantined = list(tmp_path.glob("long_term_memory.json.corrupt-*"))
+    assert len(quarantined) == 1
+    assert quarantined[0].read_text(encoding="utf-8") == original
+
+    saved = store.save(content="new current-version memory")
+
+    assert saved.ok
+    assert quarantined[0].read_text(encoding="utf-8") == original
+    current = json.loads(store.path.read_text(encoding="utf-8"))
+    assert current["version"] == SCHEMA_VERSION
+    assert [record["content"] for record in current["records"]] == [
+        "new current-version memory"
+    ]
+
+
+def test_failed_quarantine_blocks_reads_and_writes_without_touching_original(
+    tmp_path, monkeypatch
+):
+    store = make_store(tmp_path)
+    original = json.dumps(
+        {
+            "version": SCHEMA_VERSION + 1,
+            "updated_at": TS,
+            "records": [{"id": "a" * 32, "scope": "global", "content": "keep me"}],
+        }
+    )
+    store.path.parent.mkdir(parents=True, exist_ok=True)
+    store.path.write_text(original, encoding="utf-8")
+    monkeypatch.setattr(os, "replace", lambda *_args: (_ for _ in ()).throw(PermissionError("locked")))
+
+    with pytest.raises(MemoryStoreError, match="could not quarantine"):
+        store.read()
+    with pytest.raises(MemoryStoreError, match="could not quarantine"):
+        store.save(content="must not replace the original")
+
+    assert store.path.read_text(encoding="utf-8") == original
+    assert list(tmp_path.glob("*.tmp")) == []
 
 
 def test_read_warns_when_the_document_exceeds_the_cap(tmp_path, caplog):

@@ -8,8 +8,9 @@ from io import BytesIO
 from typing import Any
 from urllib.parse import unquote, urlparse
 
-import requests
 from langchain_core.documents import Document
+
+from src.utils.url_security import PublicHttpSession
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +58,7 @@ class PdfPageLoader:
         headers: Mapping[str, str] | None = None,
         verify_ssl: bool = True,
         session: Any | None = None,
+        proxy_url: str = "",
         max_pages: int = MAX_PDF_PAGES,
     ) -> None:
         self.url = url
@@ -64,7 +66,7 @@ class PdfPageLoader:
         self.headers = {"User-Agent": PDF_USER_AGENT, **dict(headers or {})}
         self.verify_ssl = verify_ssl
         self.max_pages = max(1, int(max_pages))
-        self._session = session or requests
+        self._session = session or PublicHttpSession(proxy_url=proxy_url)
 
     def load(self) -> list[Document]:
         """Download one PDF and return its extracted text as a Document."""

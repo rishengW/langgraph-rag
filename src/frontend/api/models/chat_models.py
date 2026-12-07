@@ -7,6 +7,12 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
 
+class ChatAuthRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    api_key: str = Field(..., min_length=1, max_length=512)
+
+
 class StartChatRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -98,6 +104,7 @@ class UploadResponse(BaseModel):
 
 
 __all__ = [
+    "ChatAuthRequest",
     "HistoryResponse",
     "HistoryTurn",
     "MessageRequest",

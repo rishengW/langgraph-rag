@@ -15,8 +15,11 @@ from src.backend.graph.events import (
 )
 from src.backend.graph.executor import ANSWER_NODES, GraphExecutor
 from src.backend.graph.timing import (
+    LOG_BACKUP_COUNT_ENV,
+    LOG_MAX_BYTES_ENV,
     LOG_PATH_ENV,
     TurnTiming,
+    log_llm_call,
     log_turn_timing,
     timed_llm_call,
 )
@@ -155,6 +158,75 @@ def test_log_turn_timing_disabled_when_env_off(
     assert not log_path.exists()
 
 
+def test_timing_file_rotates_at_size_limit_and_prunes_old_backups(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log_path = tmp_path / "rotating.log"
+    monkeypatch.setenv(LOG_PATH_ENV, str(log_path))
+    monkeypatch.setenv(LOG_MAX_BYTES_ENV, "220")
+    monkeypatch.setenv(LOG_BACKUP_COUNT_ENV, "2")
+
+    for index in range(9):
+        log_llm_call(node="agent", prompt_chars=index, answer_chars=0)
+
+    assert log_path.exists()
+    assert log_path.stat().st_size <= 220
+    rotated = sorted(log_path.parent.glob("rotating.log.*"))
+    assert [path.name for path in rotated] == ["rotating.log.1", "rotating.log.2"]
+    assert all(path.stat().st_size <= 220 for path in rotated)
+    # The oldest backup was discarded rather than accumulating indefinitely.
+    combined = "\n".join(
+        path.read_text(encoding="utf-8") for path in [*rotated, log_path]
+    )
+    assert "prompt_chars=0" not in combined
+    assert "prompt_chars=8" in combined
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        (LOG_MAX_BYTES_ENV, "not-an-integer"),
+        (LOG_MAX_BYTES_ENV, "0"),
+        (LOG_MAX_BYTES_ENV, "-1"),
+        (LOG_BACKUP_COUNT_ENV, "0"),
+        (LOG_BACKUP_COUNT_ENV, "101"),
+    ],
+)
+def test_invalid_rotation_settings_fail_closed_without_affecting_console_logging(
+    name: str,
+    value: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    log_path = tmp_path / "invalid.log"
+    monkeypatch.setenv(LOG_PATH_ENV, str(log_path))
+    monkeypatch.setenv(name, value)
+    caplog.set_level(logging.INFO, logger="src.backend.graph.timing")
+
+    log_llm_call(node="agent", answer_chars=4)
+
+    assert not log_path.exists()
+    assert "llm_timing" in caplog.text
+    assert "Request timing file logging is disabled" in caplog.text
+
+
+def test_rotation_write_failure_does_not_escape_to_the_caller(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log_path = tmp_path / "failure.log"
+    monkeypatch.setenv(LOG_PATH_ENV, str(log_path))
+    monkeypatch.setenv(LOG_MAX_BYTES_ENV, "1")
+
+    def fail_to_rotate(self, record):  # noqa: ANN001, ARG001
+        raise OSError("disk unavailable")
+
+    monkeypatch.setattr(
+        "src.backend.graph.timing.RotatingFileHandler.emit", fail_to_rotate
+    )
+    log_llm_call(node="agent", answer_chars=4)
+
+
 def test_timed_llm_call_logs_success_and_returns_result(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -198,7 +270,7 @@ def test_timed_llm_call_logs_error_and_reraises(
         deepseek_model = "deepseek-v4-pro"
 
     def _boom() -> None:
-        raise RuntimeError("provider down")
+        raise RuntimeError("provider down DASHSCOPE_API_KEY=timing-secret-123")
 
     with pytest.raises(RuntimeError, match="provider down"):
         timed_llm_call("generate", _FakeSettings(), _boom, prompt_chars=10)
@@ -208,6 +280,57 @@ def test_timed_llm_call_logs_error_and_reraises(
     assert "node=generate" in file_line
     assert "outcome=error" in file_line
     assert "provider down" in file_line
+    assert "timing-secret-123" not in file_line
+
+
+@pytest.mark.parametrize(
+    ("message", "secret"),
+    [
+        ("provider rejected DASHSCOPE_API_KEY=timing-secret-123", "timing-secret-123"),
+        (
+            'provider returned {"DASHSCOPE_API_KEY": "timing-secret-123"}',
+            "timing-secret-123",
+        ),
+        ("Authorization: Bearer timing-secret-123", "timing-secret-123"),
+        (
+            "GET https://user:timing-secret-123@example.com/v1?api_key=timing-secret-123",
+            "timing-secret-123",
+        ),
+        ("provider exposed sk-abcdefghijklmnopqrstuv", "sk-abcdefghijklmnopqrstuv"),
+    ],
+)
+def test_llm_error_logs_redact_secret_shapes(
+    message: str,
+    secret: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    log_path = tmp_path / "secret.log"
+    monkeypatch.setenv(LOG_PATH_ENV, str(log_path))
+    caplog.set_level(logging.INFO, logger="src.backend.graph.timing")
+
+    log_llm_call(node="generate", outcome="error", error=message)
+
+    combined = log_path.read_text(encoding="utf-8") + caplog.text
+    assert secret not in combined
+    assert "[REDACTED]" in combined
+
+
+def test_turn_timing_redacts_raw_error_event_and_direct_assignment() -> None:
+    secret = "timing-secret-123"
+    timing = TurnTiming(request_id="req-secret", thread_id="t-secret", transport="stream")
+    timing.observe(
+        ErrorEvent(
+            message=f'{{"DASHSCOPE_API_KEY": "{secret}"}}',
+            recoverable=False,
+        )
+    )
+    assert secret not in timing.format_line()
+
+    direct = TurnTiming(request_id="req-direct", thread_id="t-direct", transport="invoke")
+    direct.error_message = f"Authorization: Bearer {secret}"
+    assert secret not in direct.format_line()
 
 
 class _TokenGraph:

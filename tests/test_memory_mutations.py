@@ -251,6 +251,17 @@ def test_save_refuses_credential_like_content(store):
     assert store.read() == ()
 
 
+def test_save_refuses_json_credential_content_without_persisting_it(store):
+    payload = '{"DASHSCOPE_API_KEY": "fake-secret-123"}'
+
+    outcome = store.save(content=payload)
+
+    assert not outcome.ok
+    assert "credential" in outcome.message
+    assert "fake-secret-123" not in outcome.message
+    assert store.read() == ()
+
+
 def test_save_refuses_credential_like_tag(store):
     outcome = store.save(content="harmless", tags=["AKIAIOSFODNN7EXAMPLE"])
 
@@ -603,7 +614,7 @@ def test_forget_by_query_deletes_matches(store):
     store.save(content="metric charts preferred")
     keep = store.save(content="unrelated entirely").record_id
 
-    outcome = store.forget(query="metric")
+    outcome = store.forget(query="metric", allow_multiple=True)
 
     assert outcome.ok
     assert len(outcome.deleted) == 2
@@ -615,12 +626,65 @@ def test_forget_by_query_caps_deletions_and_reports_the_remainder(store):
     for index in range(MAX_FORGET_DELETES + 4):
         store.save(content=f"metric memory {index}")
 
-    outcome = store.forget(query="metric")
+    outcome = store.forget(query="metric", allow_multiple=True)
 
     assert len(outcome.deleted) == MAX_FORGET_DELETES
     assert outcome.unmatched == 4
     assert "4 further match" in outcome.message
     assert len(store.read()) == 4
+
+
+@pytest.mark.parametrize("query", ["the", "a", "memory", "记忆", "please"])
+def test_forget_rejects_generic_queries_without_deleting_anything(store, query):
+    store.save(content="the first note")
+    store.save(content="another note")
+    before = store.path.read_text(encoding="utf-8")
+
+    outcome = store.forget(query=query)
+
+    assert not outcome.ok
+    assert outcome.deleted == ()
+    assert "distinctive" in outcome.message
+    assert store.path.read_text(encoding="utf-8") == before
+
+
+def test_forget_generic_query_cannot_be_forced_with_batch_flag(store):
+    store.save(content="the first note")
+    store.save(content="another note")
+    before = store.path.read_text(encoding="utf-8")
+
+    outcome = store.forget(query="the", allow_multiple=True)
+
+    assert not outcome.ok
+    assert outcome.deleted == ()
+    assert store.path.read_text(encoding="utf-8") == before
+
+
+def test_forget_refuses_multiple_matches_by_default(store):
+    store.save(content="metric units preferred")
+    store.save(content="metric charts preferred")
+    keep = store.save(content="unrelated entirely").record_id
+    before = store.read()
+
+    outcome = store.forget(query="metric")
+
+    assert not outcome.ok
+    assert outcome.deleted == ()
+    assert outcome.unmatched == 2
+    assert "memory_id" in outcome.message
+    assert store.read() == before
+    assert any(record.id == keep for record in store.read())
+
+
+def test_forget_query_requires_every_meaningful_term(store):
+    target = store.save(content="alpha beta preference").record_id
+    partial = store.save(content="alpha only").record_id
+
+    outcome = store.forget(query="alpha beta")
+
+    assert outcome.ok
+    assert outcome.deleted == (target,)
+    assert [record.id for record in store.read()] == [partial]
 
 
 def test_forget_by_query_with_no_match_changes_nothing(store):

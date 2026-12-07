@@ -288,7 +288,14 @@ def rewrite_search_query_llm(
         )
 
     try:
-        response = llm.invoke([HumanMessage(content=prompt)])
+        from src.backend.graph.timing import timed_llm_call
+
+        response = timed_llm_call(
+            "rewrite_search_query",
+            settings,
+            lambda: llm.invoke([HumanMessage(content=prompt)]),
+            prompt_chars=len(prompt),
+        )
         rewritten = str(response.content).strip().strip("\"'")
     except Exception as exc:
         logger.warning("LLM query rewrite failed; using mechanical fallback: %s", exc)

@@ -11,6 +11,7 @@ from difflib import SequenceMatcher
 from typing import Any
 
 from langchain_core.messages import AIMessage, HumanMessage
+from langgraph.config import get_config
 from langgraph.config import get_stream_writer
 
 from src.config import Settings
@@ -59,6 +60,29 @@ def _announce_web_fetches(urls: Sequence[str]) -> None:
             return
 
 
+def web_turn_budget_node(settings: Settings) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    """Start one wall-clock budget per lightweight graph invocation."""
+
+    def start(_state: dict[str, Any]) -> dict[str, Any]:
+        seconds = max(1, int(getattr(settings, "web_search_total_deadline_seconds", 60)))
+        return {"web_turn_deadline_at": time.time() + seconds}
+
+    return start
+
+
+def _web_turn_deadline(state: dict[str, Any], settings: Settings) -> float:
+    """Reuse the graph deadline, with a direct-call compatibility fallback."""
+
+    try:
+        value = float(state.get("web_turn_deadline_at") or 0)
+    except (TypeError, ValueError):
+        value = 0
+    if value > 0:
+        return value
+    seconds = max(1, int(getattr(settings, "web_search_total_deadline_seconds", 60)))
+    return time.time() + seconds
+
+
 def web_answer_factory(
     settings: Settings,
     question_resolver: QuestionResolver = chat_question_resolver,
@@ -81,6 +105,7 @@ def web_answer_factory(
         # to a single retry. The counter is read by ``route_after_web_answer``
         # in src/backend/graph/edges.py.
         attempts = int(state.get("web_answer_attempts", 0) or 0) + 1
+        deadline_at = _web_turn_deadline(state, settings)
 
         from ...web_search.claim_consensus import assess_status_consensus
         from ...web_search.common import is_page_text_relevant
@@ -105,6 +130,25 @@ def web_answer_factory(
             js_retry_budget=settings.web_search_js_retry_budget,
             max_link_density=settings.web_search_max_link_density,
             min_content_words=settings.web_search_min_content_words,
+            deadline_at=deadline_at,
+            http_max_retries=min(
+                2, max(0, int(getattr(settings, "web_search_http_max_retries", 1)))
+            ),
+            min_successful_pages=max(
+                0, int(getattr(settings, "web_search_min_successful_pages", 2))
+            ),
+            failure_cache_ttl_seconds=max(
+                0, int(getattr(settings, "page_load_failure_cache_ttl_seconds", 60))
+            ),
+            js_retry_on_load_failure=bool(
+                getattr(settings, "web_search_js_retry_on_load_failure", False)
+            ),
+            proxy_url=str(getattr(settings, "web_search_proxy_url", "") or ""),
+            reader_url=str(getattr(settings, "web_search_reader_url", "") or ""),
+            reader_api_key=str(getattr(settings, "web_search_reader_api_key", "") or ""),
+            proxy_fallback_only=bool(
+                getattr(settings, "web_search_proxy_fallback_only", True)
+            ),
         )
         fetch_ms = (time.monotonic() - fetch_started_at) * 1000.0
         logger.info(
@@ -171,6 +215,21 @@ def web_answer_factory(
                 )
             ]
         if not direct_fetch:
+            request_context = _request_log_context()
+            topical_pages = _review_edge_candidates_by_cross_encoder(
+                structural_pages,
+                topical_pages,
+                question,
+                settings,
+                thread_id=request_context[0],
+                request_id=request_context[1],
+            )
+            topical_pages = _rescue_by_provider_metadata(
+                structural_pages,
+                topical_pages,
+                question,
+                state,
+            )
             topical_pages = _rescue_semantically_relevant_pages(
                 structural_pages,
                 topical_pages,
@@ -191,6 +250,18 @@ def web_answer_factory(
             logger.info(
                 "Filtered near-duplicate web source content: urls=%s",
                 ", ".join(duplicate_urls),
+            )
+        # Order the admitted pages by cross-encoder relevance when the configured
+        # rerank strategy asks for it. This only reorders: every page that passed
+        # the deterministic gates stays in the prompt, so a rerank failure or an
+        # unlucky score can never drop evidence. The prompt builder consumes
+        # ``pages`` in order under one token budget, so the ordering decides which
+        # sources survive truncation.
+        if not direct_fetch:
+            relevant_pages = _rank_pages_by_cross_encoder(
+                relevant_pages,
+                question,
+                settings,
             )
         missing_years = _missing_year_evidence(relevant_pages, question)
         if missing_years and not direct_fetch:
@@ -238,6 +309,7 @@ def web_answer_factory(
                 # web-search mode never substitutes model training knowledge.
                 "web_answer_no_readable_content": True,
                 "web_answer_attempts": attempts,
+                "web_turn_deadline_at": deadline_at,
             }
 
         _record_domain_outcomes(settings, pages, relevant_pages)
@@ -286,6 +358,7 @@ def web_answer_factory(
             # counter for parity with the failure branch.
             "web_answer_no_readable_content": False,
             "web_answer_attempts": attempts,
+            "web_turn_deadline_at": deadline_at,
         }
 
     return web_answer
@@ -328,7 +401,7 @@ def _message_role(message: Any) -> str:
     role = getattr(message, "type", None)
     if role:
         return str(role)
-    if isinstance(message, (tuple, list)) and message:
+    if isinstance(message, tuple | list) and message:
         return str(message[0])
     return str(message.__class__.__name__).lower()
 
@@ -381,6 +454,62 @@ def _record_domain_outcomes(
         logger.warning("Could not record domain reputation outcomes: %s", exc)
 
 
+def _rescue_by_provider_metadata(
+    candidates: Sequence[Any],
+    admitted: list[Any],
+    question: str,
+    state: dict[str, Any],
+) -> list[Any]:
+    """Re-admit pages whose provider title/snippet matches the query.
+
+    Provider metadata is a free, deterministic signal that does not require
+    loading an embedding model. It is used as a rescue layer before the optional
+    semantic scorer, so lexically rejected pages get a second chance when the
+    search provider clearly labelled them as on-topic.
+    """
+
+    from ...web_search.common import text_relevance_delta
+
+    rejected = [page for page in candidates if page not in admitted]
+    if not rejected:
+        return admitted
+
+    metadata_by_url: dict[str, str] = {}
+    for result_set in state.get("web_search_result_metadata") or []:
+        if not isinstance(result_set, list):
+            continue
+        for item in result_set:
+            if not isinstance(item, dict):
+                continue
+            url = str(item.get("url") or "").strip()
+            title = str(item.get("title") or "").strip()
+            snippet = str(item.get("snippet") or "").strip()
+            if url and (title or snippet):
+                metadata_by_url[url] = f"{title} {snippet}".strip()
+
+    if not metadata_by_url:
+        return admitted
+
+    rescued_ids: set[int] = set()
+    for page in rejected:
+        url = getattr(page, "url", "") or ""
+        provider_text = metadata_by_url.get(url, "")
+        if not provider_text:
+            continue
+        delta = text_relevance_delta(provider_text, question)
+        if delta > 0:
+            rescued_ids.add(id(page))
+            logger.info(
+                "Rescued page by provider title/snippet: url=%s delta=%d",
+                url,
+                delta,
+            )
+
+    if not rescued_ids:
+        return admitted
+    return [page for page in candidates if page in admitted or id(page) in rescued_ids]
+
+
 def _rescue_semantically_relevant_pages(
     candidates: Sequence[Any],
     admitted: list[Any],
@@ -428,6 +557,260 @@ def _rescue_semantically_relevant_pages(
             )
     # Preserve the original ranked order of the candidate list.
     return [page for page in candidates if page in admitted or id(page) in rescued]
+
+
+def _request_log_context() -> tuple[str, str]:
+    """Return request identifiers for score logs, never the user's query text."""
+
+    try:
+        configurable = get_config().get("configurable", {})
+    except Exception:  # noqa: BLE001 - direct unit calls may have no graph config
+        configurable = {}
+    if not isinstance(configurable, dict):
+        configurable = {}
+    thread_id = str(configurable.get("thread_id") or "unknown")
+    request_id = str(
+        configurable.get("request_id")
+        or configurable.get("run_id")
+        or "unknown"
+    )
+    return thread_id[:128], request_id[:128]
+
+
+def _review_edge_candidates_by_cross_encoder(
+    candidates: Sequence[Any],
+    admitted: list[Any],
+    question: str,
+    settings: Settings,
+    *,
+    max_candidates: int = 4,
+    thread_id: str = "unknown",
+    request_id: str = "unknown",
+) -> list[Any]:
+    """Review only lexical borderline pages with the configured cross-encoder.
+
+    Hard evidence requirements (explicit years, quantities, and typed evidence)
+    are never waived. A page is eligible for review only when it shares a named
+    entity with the question and was rejected for insufficient lexical coverage,
+    not because it missed a hard fact. Provider failure preserves the rejection.
+    """
+
+    from .common import _rerank_strategy
+    from ...web_search.common import (
+        _normalize_relevance_text,
+        _requested_years,
+        _search_query_terms,
+        _YEAR_RE,
+        _is_quantitative_query,
+        _has_quantity_answer,
+    )
+    from ...web_search.evidence import has_required_answer_evidence
+
+    if _rerank_strategy(settings) != "cross_encoder":
+        return admitted
+
+    rejected = [page for page in candidates if page not in admitted]
+    if not rejected:
+        return admitted
+
+    from ...web_search.common import _term_matches_text
+
+    query_terms = set(_search_query_terms(question))
+    latin_entities = {
+        term
+        for term in query_terms
+        if term[0].isascii()
+        and term[0].isalpha()
+        and term not in {"latest", "current", "news", "model", "llm"}
+    }
+    generic_cjk_terms = {
+        "最新", "新的", "最近", "近一", "一次", "什么", "么时", "时候", "么是",
+        "中国", "新闻", "官方", "消息", "访问", "来访",
+    }
+    candidate_terms = latin_entities or {
+        term for term in query_terms if term not in generic_cjk_terms
+    }
+    if not candidate_terms:
+        return admitted
+
+    edge_pages: list[Any] = []
+    for page in rejected:
+        text = str(getattr(page, "text", "") or "")
+        title = str(getattr(page, "title", "") or "")
+        combined = _normalize_relevance_text(f"{title} {text}")
+        if not combined.strip():
+            continue
+        if not any(_term_matches_text(term, combined) for term in candidate_terms):
+            continue
+        requested_years = _requested_years(question)
+        if requested_years and not requested_years & set(_YEAR_RE.findall(combined)):
+            continue
+        if _is_quantitative_query(question) and not _has_quantity_answer(combined, question):
+            continue
+        if not has_required_answer_evidence(combined, question):
+            continue
+        edge_pages.append(page)
+
+    if not edge_pages:
+        return admitted
+
+    edge_pages = edge_pages[: max(1, min(int(max_candidates), 8))]
+    scores = _cross_encoder_relevance_scores(question, edge_pages, settings)
+    if scores is None:
+        return admitted
+
+    from ...web_search.bm25 import bm25_scores, fuse_relevance_scores, normalize_scores
+
+    lexical_scores = bm25_scores(
+        question,
+        [str(getattr(page, "text", "") or "") for page in edge_pages],
+    )
+    normalized_lexical_scores = normalize_scores(lexical_scores)
+    semantic_weight = float(
+        getattr(settings, "web_search_bm25_cross_encoder_weight", 0.75)
+    )
+    fused_scores = fuse_relevance_scores(
+        lexical_scores,
+        scores,
+        cross_encoder_weight=semantic_weight,
+    )
+    threshold = float(getattr(settings, "web_search_cross_encoder_min_score", 0.5))
+    rescued_ids = {
+        id(page)
+        for page, score in zip(edge_pages, fused_scores, strict=True)
+        if score >= threshold
+    }
+    for page, lexical_score, normalized_lexical, semantic_score, fused_score in zip(
+        edge_pages,
+        lexical_scores,
+        normalized_lexical_scores,
+        scores,
+        fused_scores,
+        strict=True,
+    ):
+        logger.info(
+            "Edge relevance score: thread_id=%s request_id=%s url=%s "
+            "bm25_raw=%.4f bm25_norm=%.4f cross_encoder_raw=%.4f "
+            "semantic_weight=%.2f fused=%.4f threshold=%.4f admitted=%s",
+            thread_id,
+            request_id,
+            getattr(page, "url", ""),
+            lexical_score,
+            normalized_lexical,
+            semantic_score,
+            semantic_weight,
+            fused_score,
+            threshold,
+            str(id(page) in rescued_ids).lower(),
+        )
+    if not rescued_ids:
+        return admitted
+    return [page for page in candidates if page in admitted or id(page) in rescued_ids]
+
+
+def _cross_encoder_relevance_scores(
+    question: str,
+    pages: Sequence[Any],
+    settings: Settings,
+) -> list[float] | None:
+    """Return raw TextReRank scores, never rank points, for edge admission."""
+
+    from src.utils.retry import dashscope_call_with_retry
+
+    try:
+        from dashscope import TextReRank
+
+        response = dashscope_call_with_retry(
+            TextReRank,
+            {
+                "model": getattr(settings, "rerank_model", "gte-rerank-v2"),
+                "query": question,
+                "documents": [str(getattr(page, "text", "") or "") for page in pages],
+                "top_n": len(pages),
+                "api_key": settings.dashscope_api_key,
+                "return_documents": False,
+            },
+        )
+        results = (response.output or {}).get("results") or []
+    except Exception as exc:  # noqa: BLE001 - a failed review must not admit pages
+        logger.warning("Cross-encoder edge review failed; keeping lexical rejection: %s", exc)
+        return None
+
+    if len(results) != len(pages):
+        logger.warning(
+            "Cross-encoder edge review returned %s result(s) for %s candidate(s)",
+            len(results),
+            len(pages),
+        )
+        return None
+
+    scores: list[float] = []
+    for entry in results:
+        try:
+            index = int(entry.get("index", -1))
+            score = float(entry.get("relevance_score", entry.get("score", -1.0)))
+        except (AttributeError, TypeError, ValueError):
+            return None
+        if not 0 <= index < len(pages):
+            return None
+        scores.append((index, score))
+    if {index for index, _score in scores} != set(range(len(pages))):
+        logger.warning("Cross-encoder edge review returned duplicate or missing indices")
+        return None
+    return [score for _index, score in sorted(scores)]
+
+
+def _rank_pages_by_cross_encoder(
+    pages: list[Any],
+    question: str,
+    settings: Settings,
+) -> list[Any]:
+    """Reorder admitted pages by the configured cross-encoder rerank strategy.
+
+    Reuses the main graph's ``_rerank_scores`` so the lightweight graph honours the
+    same ``RERANK_STRATEGY``/``RERANK_MODEL`` configuration instead of silently
+    ignoring it. Every input page is returned, only the order changes, and any
+    provider failure falls back to the incoming order because ``_rerank_scores``
+    itself degrades to lexical scoring. ``rerank_max_chunks`` bounds the API call.
+    """
+
+    if len(pages) <= 1:
+        return pages
+
+    from .common import _rerank_scores, _rerank_strategy
+
+    strategy = _rerank_strategy(settings)
+    if strategy == "lexical":
+        return pages
+
+    texts = [str(getattr(page, "text", "") or "") for page in pages]
+    try:
+        # Called directly rather than through ``timed_llm_call``: that helper logs
+        # the turn's chat model in ``llm_timing``, which would misattribute this
+        # rerank call to the DeepSeek chat model instead of ``RERANK_MODEL``.
+        # ``_rerank_scores`` already degrades to lexical scoring on any failure.
+        scores = _rerank_scores(question, texts, settings)
+    except Exception as exc:  # noqa: BLE001 - ranking must never drop evidence
+        logger.warning("Web page rerank failed; keeping incoming order: %s", exc)
+        return pages
+
+    if not isinstance(scores, list) or len(scores) != len(pages):
+        logger.warning(
+            "Web page rerank returned %s score(s) for %s page(s); keeping incoming order",
+            len(scores) if isinstance(scores, list) else "non-list",
+            len(pages),
+        )
+        return pages
+
+    order = sorted(range(len(pages)), key=lambda index: (-float(scores[index]), index))
+    ranked = [pages[index] for index in order]
+    if any(page is not original for page, original in zip(ranked, pages, strict=True)):
+        logger.info(
+            "Reranked web sources by %s: urls=%s",
+            strategy,
+            ", ".join(str(getattr(page, "url", "") or "") for page in ranked),
+        )
+    return ranked
 
 
 def _dedupe_near_duplicate_pages(
@@ -514,4 +897,4 @@ def _missing_year_evidence(pages: Sequence[Any], question: str) -> list[str]:
     ]
 
 
-__all__ = ["web_answer_factory"]
+__all__ = ["web_answer_factory", "web_turn_budget_node"]

@@ -39,6 +39,25 @@ def test_rewrite_validation_rejects_translation_and_invented_years():
     )
 
 
+def test_rewrite_with_respaced_cjk_entities_is_accepted():
+    # ``_extract_entities`` keeps a long CJK noun phrase as one entity, so an
+    # expand rewrite that re-spaces the same wording must still validate. Exact
+    # phrase matching would reject every paraphrase and make ``expand`` a no-op.
+    assert validate_query_candidate(
+        "金正恩对中国国事访问的新闻",
+        "金正恩 中国 国事访问 新闻",
+        allow_partial=True,
+    )
+
+
+def test_rewrite_that_abandons_cjk_entities_is_rejected():
+    assert not validate_query_candidate(
+        "金正恩对中国国事访问的新闻",
+        "如何制作意大利面",
+        allow_partial=True,
+    )
+
+
 def test_policy_query_uses_exact_title_and_generic_government_site_filter():
     queries = plan_search_queries("《南京市住房租赁管理办法》什么时候生效？")
 

@@ -55,6 +55,7 @@ A valid result is a bounded JSON summary with `status` equal to `passed`, the re
 
 - Record the candidate image as `sha256:<digest>` and a distinct known-good rollback digest. Verify signature/SBOM/scans in the release system.
 - Confirm `RAG_ENV=production`, `RAG_WORKER_COUNT=1`, `RAG_REPLICA_COUNT=1`, `WEB_CONCURRENCY=1`, no reload flag, authenticated ingress, exact hosts/origins, and restricted egress.
+- Confirm `DISABLE_SSL_VERIFY` is unset or false. As a negative control in the isolated rehearsal only, start with `DISABLE_SSL_VERIFY=true` and require settings loading to fail before any provider connection; confirm SSL defaults and CA-bundle variables were not changed. Never use this drill to weaken the production certificate boundary.
 - Confirm the protected persistent volume is mounted at the expected root and only the service identity can read/write it.
 - Complete and verify the backup drill before changing code or schema.
 
@@ -65,7 +66,7 @@ A valid result is a bounded JSON summary with `status` equal to `passed`, the re
 3. Start the candidate digest as one chat process.
 4. Confirm public `/health` is live and `/ready` is ready. Through the restricted authenticated route, confirm required dependency health without copying details into public evidence.
 5. Invoke one authenticated QA request and one controlled chat/session request.
-6. Verify logs/audit events are correlated and contain no credential, question, source-content, or secret marker.
+6. Verify logs/audit events are correlated and contain no credential, question, source-content, or secret marker. Confirm the request-timing log rotates at its configured `REQUEST_TIMING_LOG_MAX_BYTES` and retains no more than `REQUEST_TIMING_LOG_BACKUP_COUNT` rotated files; invalid bounds must disable file output rather than permit unbounded append. Also confirm `logs/application.log` is enabled when required, is credential-redacted, and writes one `APPLICATION_RUN_START` separator at each service start.
 
 **Pass criteria:** one candidate instance serves; readiness and smoke checks pass; state uses the intended volume; auth and tool surface fail closed. Otherwise execute rollback.
 
@@ -161,6 +162,34 @@ Perform the outage with network policy or a controlled unavailable test endpoint
 6. Record a UTC timeline, decisions, evidence references, customer-impact statement, follow-up owner, and expiry/rotation of temporary access. Close only after an independent operator verifies recovery.
 
 **Pass criteria:** the team detects, contains, recovers, and verifies within the rehearsal objective; evidence stays bounded and secret-free; every follow-up has an owner.
+
+## Application-log inspection
+
+Use the operational log for bounded troubleshooting, not as a transcript of user
+queries or page content. The default path is `logs/application.log`; request
+ timing remains in `logs/request_timing.log`.
+
+```powershell
+# Recent operational events
+Get-Content "logs/application.log" -Tail 100
+
+# Identify each service-start boundary
+Select-String -Path "logs/application.log" -Pattern "APPLICATION_RUN_START"
+
+# Inspect BM25/cross-encoder admission-review scores
+Select-String -Path "logs/application.log" -Pattern "Edge relevance score"
+```
+
+`Edge relevance score` entries include `thread_id`, `request_id`, BM25 raw and
+normalized scores, raw cross-encoder score, semantic weight, fused score,
+threshold, and admission result. The user's query text is not recorded. Absence
+of these entries does not by itself indicate a failure: they are emitted only
+when a lexical-edge review runs, and an unchanged page order does not produce a
+rerank message. If the file is missing, check `APP_LOG_ENABLED`, `APP_LOG_PATH`,
+`APP_LOG_LEVEL`, service startup, and whether any edge candidates were reviewed.
+Log files rotate using `APP_LOG_MAX_BYTES` and `APP_LOG_BACKUP_COUNT`; no
+application-log configuration is required beyond the defaults unless the
+operator wants a different path or threshold.
 
 ## Release decision
 

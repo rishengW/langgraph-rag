@@ -36,7 +36,7 @@ def build_currency_tool(
     *,
     requester: JsonRequester | None = None,
 ) -> BaseTool:
-    """Create a currency converter tool backed by exchangerate.host."""
+    """Create a currency converter tool backed by Frankfurter."""
 
     def _run_currency(amount: float, from_currency: str, to_currency: str) -> str:
         return convert_currency(

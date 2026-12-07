@@ -40,7 +40,7 @@ def build_web_fetch_tool(
             "content (truncated to the per-page token budget). Use when the "
             "user gives a specific URL and wants the page's actual text, or "
             "when a summary is not enough. For open-ended research across "
-            "many pages, use live web search instead."
+            "many pages, use live_web_search instead."
         ),
         args_schema=WebFetchInput,
     )
@@ -69,6 +69,12 @@ def web_fetch(url: str, *, settings: Settings) -> str:
             js_fallback_enabled=settings.web_search_js_fallback_enabled,
             js_fallback_domains=settings.web_search_js_fallback_domains,
             js_force_domains=settings.web_search_js_force_domains,
+            proxy_url=str(getattr(settings, "web_search_proxy_url", "") or ""),
+            reader_url=str(getattr(settings, "web_search_reader_url", "") or ""),
+            reader_api_key=str(getattr(settings, "web_search_reader_api_key", "") or ""),
+            proxy_fallback_only=bool(
+                getattr(settings, "web_search_proxy_fallback_only", True)
+            ),
         )
     except Exception as exc:
         return f"Could not fetch {target}: {exc}"

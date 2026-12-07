@@ -1,5 +1,10 @@
 # Production Refactor Plan
 
+> **Historical plan:** references below to `.kiro/specs/` preserve the original
+> planning context. The `.kiro` directory was removed on 2026-11-16 and those
+> paths are not expected to exist. Do not execute this archived plan as current
+> implementation guidance; see `docs/archive/README.md`.
+
 **Project:** `langgraph-rag`  
 **Status:** Proposed  
 **Scope:** Production hardening, inbound MCP server, optional outbound MCP clients  

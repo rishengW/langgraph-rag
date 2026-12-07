@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import re
+from math import isfinite
 from typing import TYPE_CHECKING, Any
 
 from langchain_core.tools import BaseTool, StructuredTool
@@ -20,6 +21,13 @@ _OPERATIONS = (
     "rank",
     "solve",
 )
+MAX_MATRIX_CHARS = 50_000
+MAX_MATRIX_DIMENSION = 20
+MAX_MATRIX_ENTRIES = 400
+MAX_ADVANCED_DIMENSION = 8
+MAX_INTEGER_DIGITS = 256
+MAX_NUMERIC_LITERAL_CHARS = 320
+MAX_NUMERIC_EXPONENT = 1024
 
 
 class LinearAlgebraInput(BaseModel):
@@ -36,7 +44,10 @@ class LinearAlgebraInput(BaseModel):
     matrix: str = Field(
         ...,
         min_length=1,
-        description=("Matrix as nested lists, e.g. '[[1, 2], [3, 4]]'. Rows are inner lists."),
+        description=(
+            "Matrix as nested lists, e.g. '[[1, 2], [3, 4]]'. Rows are inner lists. "
+            "Inputs are capped at 20x20; inverse, eigenvalues, and solve are capped at 8x8."
+        ),
     )
     matrix_b: str | None = Field(
         default=None,
@@ -101,6 +112,11 @@ def linear_algebra(
 
     try:
         primary = _parse_matrix(sympy, matrix, "matrix")
+        if op in {"inverse", "eigenvalues", "solve"} and max(primary.shape) > MAX_ADVANCED_DIMENSION:
+            return (
+                f"Linear algebra failed: {op} is limited to matrices of at most "
+                f"{MAX_ADVANCED_DIMENSION}x{MAX_ADVANCED_DIMENSION}."
+            )
         if op == "determinant":
             return _require_square(primary, "determinant") or (f"determinant = {primary.det()}")
         if op == "inverse":
@@ -138,6 +154,8 @@ def _parse_matrix(sympy: Any, raw: str, field: str) -> Any:
     text = (raw or "").strip()
     if not text:
         raise _LinAlgError(f"{field} is required.")
+    if len(text) > MAX_MATRIX_CHARS:
+        raise _LinAlgError(f"{field} exceeds the {MAX_MATRIX_CHARS} character limit.")
     try:
         data = ast.literal_eval(text)
     except (ValueError, SyntaxError) as exc:
@@ -149,6 +167,17 @@ def _parse_matrix(sympy: Any, raw: str, field: str) -> Any:
         data = [[item] for item in data]
     if not isinstance(data, (list, tuple)) or not data:
         raise _LinAlgError(f"{field} must be a non-empty list of rows.")
+    if len(data) > MAX_MATRIX_DIMENSION:
+        raise _LinAlgError(f"{field} has more than {MAX_MATRIX_DIMENSION} rows.")
+    entries = 0
+    for row in data:
+        if not isinstance(row, (list, tuple)):
+            raise _LinAlgError(f"{field} must contain only list rows.")
+        if len(row) > MAX_MATRIX_DIMENSION:
+            raise _LinAlgError(f"{field} has more than {MAX_MATRIX_DIMENSION} columns.")
+        entries += len(row)
+    if entries > MAX_MATRIX_ENTRIES:
+        raise _LinAlgError(f"{field} has more than {MAX_MATRIX_ENTRIES} entries.")
     try:
         return sympy.Matrix([[_to_number(sympy, c) for c in row] for row in data])
     except (TypeError, ValueError) as exc:
@@ -164,14 +193,25 @@ _NUMERIC_ENTRY_RE = re.compile(r"-?\d+(\.\d+)?([eE][-+]?\d+)?$|-?\d+/\d+$")
 def _to_number(sympy: Any, value: Any) -> Any:
     if isinstance(value, bool):
         raise ValueError("booleans are not valid matrix entries")
-    if isinstance(value, (int, float)):
-        return sympy.nsimplify(value) if isinstance(value, float) else sympy.Integer(value)
+    if isinstance(value, int):
+        if len(str(abs(value))) > MAX_INTEGER_DIGITS:
+            raise ValueError(f"integer entries are limited to {MAX_INTEGER_DIGITS} digits")
+        return sympy.Integer(value)
+    if isinstance(value, float):
+        if not isfinite(value):
+            raise ValueError("non-finite matrix entries are not allowed")
+        return sympy.nsimplify(value)
     if isinstance(value, str):
         text = value.strip()
+        if len(text) > MAX_NUMERIC_LITERAL_CHARS:
+            raise ValueError("numeric matrix literals are too long")
         if not _NUMERIC_ENTRY_RE.match(text):
             raise ValueError(
                 f"unsupported matrix entry {value!r}; use plain numbers or 'p/q' fractions"
             )
+        mantissa, marker, exponent = text.partition("e") if "e" in text else text.partition("E")
+        if marker and abs(int(exponent)) > MAX_NUMERIC_EXPONENT:
+            raise ValueError(f"numeric exponents are limited to +/-{MAX_NUMERIC_EXPONENT}")
         return sympy.Rational(text)
     raise ValueError(f"unsupported entry {value!r}")
 

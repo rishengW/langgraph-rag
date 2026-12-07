@@ -83,6 +83,9 @@ class RAGState(TypedDict, total=False):
     # the graph with the grounded refusal.
     web_answer_attempts: int
     web_answer_no_readable_content: bool
+    # Wall-clock deadline shared by discovery/fetch/fallback in one lightweight
+    # graph turn. Reset by the entry node; wall time survives checkpointing.
+    web_turn_deadline_at: float
     # URL-direct-fetch switch. The chat entry point sets this when the user's
     # message is dominated by a URL ("what does this link say?"): the graph
     # skips the search fan-out entirely and grounds the answer on the injected

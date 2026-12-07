@@ -29,7 +29,7 @@ langgraph-rag/
 |   |-- backend/
 |   |   |-- adapters/mcp_client/  # Outbound MCP client adapter (config, lifecycle, runtime, SSRF guards)
 |   |   |-- application/          # Chat/RAG application services, turn execution, session lifecycle
-|   |   |-- graph/                # LangGraph builder, state, edges, executor, metrics
+|   |   |-- graph/                # LangGraph builder, state, edges, executor, metrics, request timing
 |   |   |   |-- nodes/            # Node factories (agent, condense, decompose, bounded search, expand, generate, grade, merge, rewrite, web_answer, optional planning/reflection)
 |   |   |-- llm/                  # LLM provider seam (DashScope, DeepSeek), prompts, citation sanitizer
 |   |   |-- mcp/                  # Tool catalog, policy, secrets redaction, telemetry
@@ -134,6 +134,11 @@ Key settings:
 | `EMBEDDING_MODEL` | `text-embedding-v4` | Embedding model |
 | `CHAT_CONTEXT_MAX_TURNS` | `8` | Recent chat turns projected into model calls |
 | `CHAT_CONTEXT_MAX_CHARS` | `12000` | Hard character budget for the model-side chat projection |
+| `REQUEST_TIMING_LOG_ENABLED` | `true` | Append turn/LLM timing lines to the timing file; standard logging remains enabled when `false` |
+| `REQUEST_TIMING_LOG_PATH` | `logs/request_timing.log` | Size-rotated request timing log path |
+| `DISABLE_SSL_VERIFY` | `false` | Local TLS troubleshooting only; `true` makes `production`/`staging` settings loading fail before any SSL or CA-bundle mutation |
+| `REQUEST_TIMING_LOG_MAX_BYTES` | `10485760` | Rotate before a record would exceed this size (1 byte–1 GiB) |
+| `REQUEST_TIMING_LOG_BACKUP_COUNT` | `5` | Rotated files to retain (1–100) |
 | `WEB_SEARCH_ENABLED` | `true` | Enable live web search |
 | `WEB_SEARCH_LLM_QUERY_REWRITE_ENABLED` | `false` | Compatibility opt-in for an extra search-query LLM call |
 | `WEB_SEARCH_PROVIDER` | `tavily` | Primary/fallback provider; requires `TAVILY_API_KEY`, otherwise Bing/Baidu fallback applies |
@@ -142,6 +147,15 @@ Key settings:
 | `WEB_SEARCH_PROVIDER_TIMEOUT_SECONDS` | `8` | Network timeout for each provider request |
 | `WEB_SEARCH_API_TIMEOUT_SECONDS` | `20` | Request timeout for key-backed search APIs |
 | `WEB_SEARCH_DEADLINE_SECONDS` | `30` | Overall provider-discovery deadline |
+| `WEB_SEARCH_PROXY_URL` | empty | Optional administrator-configured HTTP(S) proxy for HTML/PDF/Playwright page content only; provider APIs and other tools stay direct |
+| `WEB_SEARCH_PROXY_FALLBACK_ONLY` | `true` | Try direct page loading first and use the proxy only for retryable network failures; `false` routes every page request through the proxy |
+| `WEB_SEARCH_READER_URL` | empty | Optional remote reading service endpoint for JS-heavy pages; when set, JS fallback delegates to this service instead of local Chromium |
+| `WEB_SEARCH_READER_API_KEY` | empty | Optional Bearer token for the remote reading service |
+| `WEB_SEARCH_TOTAL_DEADLINE_SECONDS` | `60` | Shared wall-clock budget for lightweight search, page loading, and bounded fallback in one turn |
+| `WEB_SEARCH_HTTP_MAX_RETRIES` | `1` | Extra attempt for transient HTTP page-load failures; JS renders and policy/TLS errors do not use it |
+| `WEB_SEARCH_MIN_SUCCESSFUL_PAGES` | `2` | Return as soon as this many URLs load successfully, cancelling pending URLs from the wait; `0` waits for the full batch. Cancelled URLs log `No document loaded for URL.`, so a low value shrinks the pool that the readability, structure, and relevance gates later draw from |
+| `WEB_SEARCH_JS_RETRY_ON_LOAD_FAILURE` | `false` | Browser-render pure network failures; by default JS retry is reserved for documents with thin/login-shell content |
+| `PAGE_LOAD_FAILURE_CACHE_TTL_SECONDS` | `60` | Recently failed URLs skip new I/O during this degradation window; `0` disables it |
 | `SERPER_API_KEY` | empty | Enables Serper and prioritizes it for Mandarin search |
 | `BRAVE_SEARCH_API_KEY` | empty | Enables Brave Search API |
 | `TAVILY_API_KEY` | empty | Enables Tavily Search API |
@@ -180,8 +194,11 @@ Key settings:
 | `FILE_READ_ENABLED` | `false` | Local file-reading tools (text, office, PDF, per-language source, structured-config, and zip readers) incl. `list_files` directory listing + chat uploads; `.pptx` uploads also require `POWERPOINT_EDIT_ENABLED` |
 | `FILE_READ_ROOT` | `.` | Root directory the file tools and uploads are confined to |
 | `FILE_READ_MAX_BYTES` | `5000000` | Maximum readable/uploadable file size in bytes |
+| `UPLOAD_MAX_REQUEST_BYTES` | `50000000` | Maximum multipart request body size, checked before parsing |
+| `UPLOAD_MAX_FILES` | `10` | Maximum files accepted in one upload batch |
 | `WORD_EDIT_ENABLED` | `false` | Word .docx creation/editing; needs FILE_READ_ENABLED too; files stay in session uploads |
-| `PDF_EDIT_ENABLED` | `false` | PDF editing (annotations, watermarks, merge/extract, form fill, metadata); needs FILE_READ_ENABLED too; files stay in session uploads; watermark needs `reportlab` |
+| `PDF_EDIT_ENABLED` | `false` | Enables two independent tools: `create_pdf_document` for new PDFs from structured text, and `edit_pdf_document` for annotations, watermarks, merge/extract, form fill, and metadata. Needs FILE_READ_ENABLED too; files stay in session uploads; creation requires `reportlab` and a Unicode font for non-ASCII text |
+| `PDF_FONT_PATH` | empty | Optional absolute path to a Unicode `.ttf`/`.ttc` font for PDF creation; ASCII-only PDFs can use Helvetica when no font is found |
 | `POWERPOINT_EDIT_ENABLED` | `false` | PowerPoint .pptx inspection/editing; needs FILE_READ_ENABLED too; files stay in session uploads |
 | `EXCEL_CREATE_ENABLED` | `false` | Excel .xlsx creation; needs FILE_READ_ENABLED and the artifact-tool Node runtime |
 | `EXCEL_EDIT_ENABLED` | `false` | Excel .xlsx editing (openpyxl); needs FILE_READ_ENABLED too; files stay in session uploads |
@@ -196,7 +213,7 @@ Key settings:
 | `YAML_EDIT_ENABLED` | `false` | YAML .yaml/.yml creation and structured path-based editing; needs FILE_READ_ENABLED too |
 | `TOML_EDIT_ENABLED` | `false` | TOML .toml creation and structured path-based editing (stdlib tomllib); needs FILE_READ_ENABLED too |
 | `XML_EDIT_ENABLED` | `false` | XML .xml creation and structured path-based editing (stdlib ElementTree; attributes as `@name`, text as `#text`); needs FILE_READ_ENABLED too |
-| `ENV_EDIT_ENABLED` | `false` | .env creation and key-based editing (comments and formatting preserved); needs FILE_READ_ENABLED too; the declared `.env.local`/`.env.example` suffixes are currently rejected on inspect/edit |
+| `ENV_EDIT_ENABLED` | `false` | .env creation and key-based editing (comments and formatting preserved); needs FILE_READ_ENABLED too; compound `.env.local`/`.env.example` names are supported, while exact sensitive `.env`/`.env.local` names remain refused |
 | `PROPERTIES_EDIT_ENABLED` | `false` | Java .properties creation and key-based editing (`#`/`!` comments, `key=value` or `key:value`; comments and formatting preserved); needs FILE_READ_ENABLED too |
 | `INI_EDIT_ENABLED` | `false` | INI .ini/.cfg/.conf creation and section.key-based editing (`[section]` headers, `#`/`;` comments; comments and formatting preserved); needs FILE_READ_ENABLED too |
 | `R_EDIT_ENABLED` | `false` | R .r creation/editing; needs FILE_READ_ENABLED too |
@@ -303,7 +320,7 @@ Skips Chroma, embeddings, and grading. The agent either answers directly (system
 - **decompose** splits a compound question into 1-3 atomic sub-questions; atomic questions bypass the decomposition LLM.
 - **search_queries** executes up to 6 distinct queries with at most 3 concurrent provider calls; this bounded fan-out is owned by the graph, so chat does not run a duplicate preliminary search or rebuild the graph per turn.
 - **merge** dedupes URLs by canonical form and ranks provider title/snippet relevance and overall quality before cross-query overlap and provider rank, keeping `web_search_top_k`.
-- **web_answer** fetches the merged URLs (HTML, PDF, or a bounded browser render), then admits pages through readability, structural measurement, query relevance, publication-date, duplicate, and evidence gates before prompting the LLM for a grounded answer. Each page's outcome is recorded against its domain for future ranking.
+- **web_answer** fetches the merged URLs (HTML, PDF, or a bounded browser render), then admits pages through readability, structural measurement, query relevance, publication-date, duplicate, and evidence gates before prompting the LLM for a grounded answer. Each page's outcome is recorded against its domain for future ranking. When `RERANK_STRATEGY=cross_encoder`, a bounded review of up to four lexical-borderline pages may admit pages that share a named entity with the question and satisfy all hard evidence constraints but were rejected for insufficient lexical coverage. Admission combines BM25 with the raw `TextReRank` relevance score (default semantic weight `0.75`), without normalizing away low semantic scores, and requires `WEB_SEARCH_CROSS_ENCODER_MIN_SCORE` (default `0.5`); API failures keep the original rejection. During this edge review, each candidate emits an `Edge relevance score` log entry containing `thread_id`, `request_id`, its BM25 raw score, batch-normalized BM25 score, raw cross-encoder score, semantic weight, fused score, threshold, and admission result. The query text itself is not logged. Admitted pages are then sorted by the same cross-encoder without dropping evidence.
 
 When `web_answer` produces no readable, relevant content and expansion has not yet fired, the post-`web_answer` edge routes to **expand**, which produces bounded keyword paraphrases per sub-question. The graph re-enters `search_queries → merge → web_answer` with the broader query set; the merge stage combines the new URLs with the first attempt's URLs rather than discarding them. A second failure routes to **fallback_answer**: a tool-free node that answers the original question from model knowledge only when it is reasonably confident, always opening with a clear statement that the answer could not be verified against live web sources, and declining otherwise. It never cites or implies a web source it did not read.
 
@@ -372,7 +389,7 @@ The agent can be given any combination of these tools via per-tool config flags.
 | `read_yaml_file` | `src/backend/tools/yaml_file.py` | `FILE_READ_ENABLED=true` | Read a .yaml or .yml from `FILE_READ_ROOT` (including session uploads) |
 | `read_toml_file` | `src/backend/tools/toml_file.py` | `FILE_READ_ENABLED=true` | Read a TOML .toml file from `FILE_READ_ROOT` |
 | `read_xml_file` | `src/backend/tools/xml_file.py` | `FILE_READ_ENABLED=true` | Read an XML .xml file from `FILE_READ_ROOT` |
-| `read_env_file` | `src/backend/tools/env_file.py` | `FILE_READ_ENABLED=true` | Read a `*.env` file (e.g. `prod.env`) from `FILE_READ_ROOT`; the protected exact names `.env`/`.env.local` stay refused, and `.env.local`/`.env.example` variants are currently rejected by the suffix check |
+| `read_env_file` | `src/backend/tools/env_file.py` | `FILE_READ_ENABLED=true` | Read env-style files from `FILE_READ_ROOT`, including compound `.env.example` names; exact sensitive `.env`/`.env.local` names stay refused |
 | `read_properties_file` | `src/backend/tools/properties_file.py` | `FILE_READ_ENABLED=true` | Read a Java .properties file from `FILE_READ_ROOT` |
 | `read_ini_file` | `src/backend/tools/ini_file.py` | `FILE_READ_ENABLED=true` | Read an INI .ini/.cfg/.conf file from `FILE_READ_ROOT` |
 | `read_c_file` | `src/backend/tools/c_file.py` | `FILE_READ_ENABLED=true` | Read a C .c/.h file from `FILE_READ_ROOT` |
@@ -404,6 +421,7 @@ The agent can be given any combination of these tools via per-tool config flags.
 | `inspect_excel_spreadsheet` | `src/backend/tools/excel_edit.py` | `FILE_READ_ENABLED=true` and `EXCEL_EDIT_ENABLED=true` | List worksheets, cells, values, and formulas of a session-uploaded .xlsx |
 | `edit_excel_spreadsheet` | `src/backend/tools/excel_edit.py` | `FILE_READ_ENABLED=true` and `EXCEL_EDIT_ENABLED=true` | Apply expected-value-checked cell, formula, row/column, worksheet, and format edits to a session-uploaded .xlsx; creates a new file |
 | `read_pdf` | `src/backend/tools/pdf_file.py` | `FILE_READ_ENABLED=true` | Extract text from a .pdf in `FILE_READ_ROOT` (needs `pypdf`) |
+| `create_pdf_document` | `src/backend/tools/pdf_create.py` | `FILE_READ_ENABLED=true` and `PDF_EDIT_ENABLED=true` | Create a new downloadable PDF from structured headings, paragraphs, lists, simple tables, and page breaks; requires ReportLab and a Unicode font for non-ASCII text |
 | `edit_pdf_document` | `src/backend/tools/pdf_edit.py` | `FILE_READ_ENABLED=true` and `PDF_EDIT_ENABLED=true` | Create an edited copy of a session-uploaded .pdf: annotations, diagonal text watermark (needs `reportlab`), merge another PDF, extract pages, fill AcroForm fields, set metadata |
 | `create_word_document` | `src/backend/tools/word_edit.py` | `FILE_READ_ENABLED=true` and `WORD_EDIT_ENABLED=true` | Create a formatted .docx in the current session with headings, lists, and tables |
 | `inspect_word_document` | `src/backend/tools/word_edit.py` | `FILE_READ_ENABLED=true` and `WORD_EDIT_ENABLED=true` | List numbered paragraphs and table cells of a session-uploaded .docx |
@@ -431,7 +449,7 @@ The agent can be given any combination of these tools via per-tool config flags.
 | `inspect_csv_file` / `edit_csv_file` / `create_csv_file` | `src/backend/tools/csv_edit.py` | `FILE_READ_ENABLED=true` and `CSV_EDIT_ENABLED=true` | Row/cell-oriented create/inspect/edit for session-uploaded .csv files (stdlib `csv` quoting); creates a new file |
 | `inspect_toml_file` / `edit_toml_file` / `create_toml_file` | `src/backend/tools/toml_edit.py` | `FILE_READ_ENABLED=true` and `TOML_EDIT_ENABLED=true` | Structured path-based create/inspect/edit for .toml (stdlib tomllib); creates a new file |
 | `inspect_xml_file` / `edit_xml_file` / `create_xml_file` | `src/backend/tools/xml_edit.py` | `FILE_READ_ENABLED=true` and `XML_EDIT_ENABLED=true` | Structured path-based create/inspect/edit for .xml (stdlib ElementTree; attributes as `@name`, text as `#text`); creates a new file |
-| `inspect_env_file` / `edit_env_file` / `create_env_file` | `src/backend/tools/env_edit.py` | `FILE_READ_ENABLED=true` and `ENV_EDIT_ENABLED=true` | Key-based create/inspect/edit for .env files (`KEY=VALUE`, `#` comments); comments and formatting preserved; creates a new file; `.env.local`/`.env.example` suffixes are currently rejected on inspect/edit |
+| `inspect_env_file` / `edit_env_file` / `create_env_file` | `src/backend/tools/env_edit.py` | `FILE_READ_ENABLED=true` and `ENV_EDIT_ENABLED=true` | Key-based create/inspect/edit for env-style files (`KEY=VALUE`, `#` comments); comments and formatting preserved; creates a new file; exact sensitive `.env`/`.env.local` names remain refused |
 | `inspect_properties_file` / `edit_properties_file` / `create_properties_file` | `src/backend/tools/properties_edit.py` | `FILE_READ_ENABLED=true` and `PROPERTIES_EDIT_ENABLED=true` | Key-based create/inspect/edit for Java .properties (`#`/`!` comments, `key=value` or `key:value`); creates a new file |
 | `inspect_ini_file` / `edit_ini_file` / `create_ini_file` | `src/backend/tools/ini_edit.py` | `FILE_READ_ENABLED=true` and `INI_EDIT_ENABLED=true` | Section.key-based create/inspect/edit for .ini/.cfg/.conf (`#`/`;` comments); creates a new file |
 | `inspect_r_file` / `edit_r_file` / `create_r_file` | `src/backend/tools/r_edit.py` | `FILE_READ_ENABLED=true` and `R_EDIT_ENABLED=true` | Line-oriented create/inspect/edit for session-uploaded .r files; creates a new file |
@@ -457,7 +475,7 @@ The agent can be given any combination of these tools via per-tool config flags.
 | `inspect_html_file` / `edit_html_file` / `create_html_file` | `src/backend/tools/html_edit.py` | `FILE_READ_ENABLED=true` and `HTML_EDIT_ENABLED=true` | Line-oriented create/inspect/edit for session-uploaded .html/.htm files; creates a new file |
 | `save_memory` | `src/backend/tools/memory_tool.py` | `MEMORY_ENABLED=true` | Remember a durable fact, preference, or task the user states about themselves; stores with optional category, tags, and scope |
 | `recall_memory` | `src/backend/tools/memory_tool.py` | `MEMORY_ENABLED=true` | Look up what is already remembered about the user by keyword; used before answering questions about the user not covered in the current conversation |
-| `forget_memory` | `src/backend/tools/memory_tool.py` | `MEMORY_ENABLED=true` | Delete stored memories by id or keyword when the user asks to forget something |
+| `forget_memory` | `src/backend/tools/memory_tool.py` | `MEMORY_ENABLED=true` | Delete by id or distinctive keyword; multiple matches require explicit user-confirmed `allow_multiple=true` |
 
 When the agent calls a non-web-search tool in the lightweight graph (weather, stock, currency, Wikipedia, directions, map, math, statistics, linear algebra, number theory, datetime, summarize-url, web-fetch, or a file reader), the post-tool edge routes back to the agent so it can synthesize the structured tool output into a final answer — bypassing the `decompose → search_queries → merge → web_answer` chain that's specific to `live_web_search`.
 
@@ -530,6 +548,39 @@ API endpoints:
 | `GET` | `/chat/config` | Returns AMap client configuration (key, timeout) to the browser |
 | `GET` | `/_AMapService/{proxied_path}` | Proxies AMap JS API requests (avoids CORS); uses `AMAP_JS_SECURITY_CODE` server-side |
 
+### Request timing logs
+
+Every completed chat turn emits a `turn_timing` record with request/thread IDs,
+transport, outcome, total and answer-ready latency, TTFT when token streaming is
+active, token/input counts, the answer node, and per-node durations. Instrumented
+LLM calls also emit `llm_timing` records with model, elapsed time, prompt/answer
+character counts, and outcome.
+
+Operational application logs are also written to `logs/application.log` while
+remaining visible in the console. This captures ordinary `src.backend.*` events
+such as tool calls, page fetching, retries, proxy failures, and errors, without
+recording chat bodies or credentials. Set `APP_LOG_ENABLED=false` to disable the
+file, or configure `APP_LOG_PATH`, `APP_LOG_LEVEL`, `APP_LOG_MAX_BYTES`, and
+`APP_LOG_BACKUP_COUNT`. Log messages are credential-redacted and truncated before
+being written. Each service start writes an `APPLICATION_RUN_START` separator
+with its timestamp, so consecutive runs can be distinguished within the same
+file. The request-timing log below remains a separate, dedicated file.
+
+Records always go through standard application logging. By default they are also
+appended to `logs/request_timing.log`; set `REQUEST_TIMING_LOG_ENABLED=false` to
+disable only the file, or `REQUEST_TIMING_LOG_PATH` to relocate it. Normal
+records contain counts rather than prompt/answer bodies, but failures can include
+exception text. Before any truncation, the shared redactor removes credential
+assignments (including JSON and provider-prefixed keys), bearer tokens, URL
+userinfo and secret query parameters, and common API-key formats. Redaction
+failure returns a fixed placeholder instead of the original exception. The
+sanitized text is then truncated to 200 characters. By default, the file rotates
+before a record would make it exceed 10 MiB and retains five rotated files.
+Configure these bounds with `REQUEST_TIMING_LOG_MAX_BYTES` and
+`REQUEST_TIMING_LOG_BACKUP_COUNT`. Invalid or out-of-range values disable file
+output rather than silently reverting to an unbounded append; standard logging
+continues. Rotation is designed for the supported single-process deployment.
+
 ### Session sidebar
 
 The chat UI has a collapsible session sidebar backed by `GET /chat/sessions`:
@@ -564,7 +615,7 @@ FILE_READ_ENABLED=true
 FILE_READ_ROOT=./uploads        # directory the tools and uploads are confined to
 FILE_READ_MAX_BYTES=5000000     # per-file size cap
 WORD_EDIT_ENABLED=true          # optional session-scoped .docx creation/editing
-PDF_EDIT_ENABLED=true           # optional session-scoped .pdf editing
+PDF_EDIT_ENABLED=true           # optional independent create_pdf_document and edit_pdf_document tools
 POWERPOINT_EDIT_ENABLED=true    # optional session-scoped .pptx inspection/editing
 EXCEL_CREATE_ENABLED=true       # optional session-scoped .xlsx creation
 EXCEL_NODE_EXECUTABLE=/path/to/loader/node
@@ -618,7 +669,7 @@ Set `FILE_READ_ROOT` to a dedicated directory rather than the project root so th
 | `read_pdf` | `.pdf` (scanned/image-only PDFs without a text layer cannot be read) |
 | `read_toml_file` | `.toml` (not uploadable; read from `FILE_READ_ROOT`) |
 | `read_xml_file` | `.xml` (not uploadable; read from `FILE_READ_ROOT`) |
-| `read_env_file` | `*.env` (not uploadable; read from `FILE_READ_ROOT`; exact `.env`/`.env.local` refused, `.env.example`/`.env.local` variants rejected) |
+| `read_env_file` | Env-style files (not uploadable; read from `FILE_READ_ROOT`; exact `.env`/`.env.local` refused, compound names such as `.env.example` supported) |
 | `read_properties_file` | `.properties` (not uploadable; read from `FILE_READ_ROOT`) |
 | `read_ini_file` | `.ini`, `.cfg`, `.conf` (not uploadable; read from `FILE_READ_ROOT`) |
 | `inspect_zip_file` / `read_zip_entry` | `.zip`, `.whl` (only `.zip` is uploadable) |
@@ -647,8 +698,9 @@ Shape locations are zero-based paths. A top-level shape is addressed as `shape_p
 - Every write tool is double-gated on top of `FILE_READ_ENABLED=true` by its own format flag: `WORD_EDIT_ENABLED=true` for .docx, `PDF_EDIT_ENABLED=true` for .pdf, `POWERPOINT_EDIT_ENABLED=true` for .pptx (also required for .pptx uploads), `EXCEL_CREATE_ENABLED=true` / `EXCEL_EDIT_ENABLED=true` for .xlsx creation/editing, and one `<FORMAT>_EDIT_ENABLED=true` per text format — `TEXT`, `MARKDOWN`, `CSV`, `TYPESCRIPT`, `JSON`, `JSONL`, `YAML`, `TOML`, `XML`, `ENV`, `PROPERTIES`, `INI`, plus the per-language editors `C`, `PYTHON`, `JAVA`, `JAVASCRIPT`, `HTML`, `R`, `RUST`, `GO`, `SQL`, `PHP`, `RUBY`, `LATEX`, `PROLOG`, `HASKELL`, `LUA`, `JULIA`, `SHELL`, `MATLAB`, `GROOVY`, `SWIFT`, `LOG`. All writes are confined to the current thread and never overwrite an existing file.
 - Excel creation uses `@oai/artifact-tool` from the loader-provided Node runtime. Set `EXCEL_NODE_EXECUTABLE` and `EXCEL_NODE_MODULES_PATH` to those loader paths; the tool creates a task-local dependency junction, validates the exported workbook, scans formula errors, and renders every worksheet before publication. The Node adapter script ships as `src/backend/tools/excel_create.mjs` and is read at runtime from next to `excel_create.py`, so it must stay in the package.
 - All paths resolve under `FILE_READ_ROOT`; `../` traversal outside the root is denied.
-- Sensitive files (`.env`, private keys, `credentials`, etc.) are always refused even inside the root.
+- Sensitive files (exact `.env` / `.env.local`, private keys, `credentials`, etc.) are always refused even inside the root. Compound suffixes such as `.env.example` are matched against the full filename, so those non-protected env-style files remain readable.
 - File type is allowlisted and size is capped (`FILE_READ_MAX_BYTES`) at both the upload endpoint and the tools.
+- Multipart bodies are capped by `UPLOAD_MAX_REQUEST_BYTES` before Starlette parses them, including chunked requests; each batch is also limited to `UPLOAD_MAX_FILES` files. These are request-level limits, not a per-session storage quota.
 - Uploads land in per-thread directories, so threads cannot read each other's files. Deleting a thread (`DELETE /chat/{id}`) also removes its upload directory.
 - The upload endpoint respects `API_KEY` auth like other mutation endpoints.
 
@@ -673,7 +725,7 @@ When enabled, three agent-callable tools appear:
 |---|---|
 | `save_memory` | Store a durable fact, preference, or task with optional category, tags, and scope |
 | `recall_memory` | Look up remembered content by keyword before answering a question about the user |
-| `forget_memory` | Delete a memory by id or by keyword when the user asks to forget something |
+| `forget_memory` | Delete one memory by id or a distinctive keyword; multiple matches require explicit `allow_multiple=true` after user confirmation |
 
 ### Automatic extraction (self-updating memory)
 
@@ -702,6 +754,10 @@ Memories carry a scope (`global` or `session`). Global memories are shared acros
 - The store file is git-ignored by default.
 - Tool results that indicate a failure are prefixed with `MEMORY_ERROR:` so the agent loop continues rather than crashing.
 - Per-turn call budgets prevent runaway tool loops.
+- Destructive keyword deletion rejects stopword-only queries and requires every meaningful term to match. Multiple matches are left untouched by default; `allow_multiple=true` is an explicit opt-in after the user has reviewed and confirmed the complete matching set, and it still cannot bypass stopword checks. Prefer deleting with the 32-character `memory_id` returned by `recall_memory`.
+- Unsupported or future schema versions are never downgraded into empty documents. The original file is quarantined byte-for-byte before a new store can be written; if quarantine fails, reads and writes fail closed so the original cannot be overwritten.
+- Secret screening covers env-style assignments and quoted JSON keys, including provider-prefixed names such as `DASHSCOPE_API_KEY`; tool-output redaction applies the same shapes to strings and nested mappings while preserving quoted JSON structure.
+- Auto-recall notes remain identifiable transport messages in checkpoint state, but the Agent receives only the current turn's note inside an explicit untrusted user-context block. Historical notes are excluded from Agent and planning prompts, so a forgotten memory is not replayed from the sliding context window.
 
 ## Web Search
 
@@ -717,6 +773,47 @@ Live web search supports key-backed APIs and HTML fallbacks in `src/backend/web_
 
 Configured API providers are automatically prioritized for predominantly Chinese queries. Discovery runs ordered provider stages with `web_search_provider_fanout=2`, independent adapter timeouts, a shared overall deadline, and per-provider circuit breakers. A stage ends provider fallback only when it yields at least two usable URLs, so a single weak hit no longer suppresses every remaining provider; thinner stages keep their URLs and the next stage merges more recall on top. If no API key is configured, Mandarin search falls back to concurrent Baidu/Bing HTML discovery. DuckDuckGo is never an automatic fallback; enable it explicitly with `WEB_SEARCH_PROVIDER=duckduckgo` or add it to `WEB_SEARCH_PROVIDERS`. An explicitly injected provider remains pinned for tests and integrations.
 
+### Outbound destination safety
+
+HTTP, PDF, and Playwright content loaders accept only public HTTP(S) destinations.
+The shared policy in `src/utils/url_security.py` rejects private/loopback/link-local
+IPs, metadata hosts, and credential-bearing URLs, validates every redirect, and
+checks the connected socket peer against approved DNS answers to resist DNS
+rebinding. The validator supports the live socket retained by streaming urllib3
+responses, tolerates bounded same-session DNS rotation/connection reuse, and can
+accept an HTTPS CDN mismatch only when certificate verification is enabled and
+the certificate covers the redirected request host. Plain HTTP, disabled TLS
+verification, private peers, and unavailable or invalid certificates still fail
+closed. This applies to `web_fetch`, `summarize_url`, and the shared document
+loader. Private-source fetching is currently not supported.
+
+### Optional page-fetch proxy
+
+Set `WEB_SEARCH_PROXY_URL` to an administrator-trusted HTTP(S) proxy to route
+HTML, PDF, and Playwright page loading through it, for example
+`http://127.0.0.1:7890`. Search-provider APIs, weather, maps, and other tools
+remain direct. Target URLs and every redirect still go through the same public
+destination policy; the connected socket must match the configured proxy, and
+proxy credentials are separated from Playwright's server URL rather than logged
+or exposed through `/chat/config`. The proxy URL is read only from trusted
+configuration, never from a user message or a tool argument. By default,
+`WEB_SEARCH_PROXY_FALLBACK_ONLY=true` makes each URL try direct loading first;
+only retryable network failures (DNS/connect/read timeouts, connection resets)
+trigger one proxy retry, while permanent HTTP errors, TLS/policy failures, and
+thin/irrelevant content do not. Set it to `false` for the previous
+always-proxy behavior. Leave the proxy URL empty to keep direct fetching.
+
+### Optional remote reading service
+
+For JS-heavy or anti-bot pages, set `WEB_SEARCH_READER_URL` to a trusted remote
+reading service (for example `https://reader.example.com`). When configured, JS
+fallback sends only the target URL to `POST {reader_url}/read` and expects a JSON
+response with a `text` field, instead of launching local Chromium. An optional
+`WEB_SEARCH_READER_API_KEY` adds a Bearer token. This offloads rendering and
+anti-bot handling from the local device, but the service receives the URLs you
+fetch, so evaluate privacy and compliance before enabling it. Leave both settings
+empty to keep local Playwright as the JS fallback.
+
 ### Filtering pipeline
 
 Hard rejections are reserved for URLs that can never be sources (auth and search paths, unresolved search-engine redirects, doorway scripts, unparseable binaries). Everything else is scored, measured, or demoted, so a relevant page is not lost to a guess about its URL shape.
@@ -726,12 +823,23 @@ Hard rejections are reserved for URLs that can never be sources (auth and search
 - **Optional semantic relevance** (`WEB_SEARCH_SEMANTIC_FILTER_ENABLED`, off by default) adds cosine similarity from a local sentence-transformers model. It can only add recall: a bounded bonus for strong matches, a rescue at the gate floor for results that lexical scoring filtered out, and a second chance for pages the lexical page gate rejected. It never lowers a lexical score or bypasses the year, quantity, and typed-evidence gates. First use downloads the model.
 - **Adaptive domain reputation** (`WEB_SEARCH_DOMAIN_REPUTATION_ENABLED`, on by default) records per-domain fetch outcomes (grounded, rejected, unreachable) in `CHROMA_DIR/web-search/reputation.sqlite3` and feeds a bounded ranking prior back into merge. It stays neutral until a domain reaches `WEB_SEARCH_DOMAIN_REPUTATION_MIN_SAMPLES`, and never rejects a URL on its own.
 - **Provider-result dedup** by canonical host/path, plus per-domain diversity in merge.
-- **Document fetching** loads HTML concurrently and extracts PDF sources with `pypdf` (bounded to 30 pages / 20 MB), so official notices and vendor whitepapers stay eligible. PDFs are recognized both by a `.pdf` path and by the `%PDF-` response header, which covers extension-less endpoints like `arxiv.org/pdf/1706.03762`. Scanned PDFs without a text layer fail like any other unreadable page.
+- **Document fetching** loads HTML concurrently and extracts PDF sources with `pypdf` (bounded to 30 pages / 20 MB), so official notices and vendor whitepapers stay eligible. PDFs are recognized both by a `.pdf` path and by the `%PDF-` response header, which covers extension-less endpoints like `arxiv.org/pdf/1706.03762`. Scanned PDFs without a text layer fail like any other unreadable page. `WEB_SEARCH_MIN_SUCCESSFUL_PAGES` bounds the wait: once that many URLs have loaded, the pending ones are cancelled and reported as `No document loaded for URL.` Because the loaders run concurrently, a low value saves roughly a second while shrinking the candidate pool that later gates and re-ranking see — see [Web-search troubleshooting](#web-search-troubleshooting).
 - **Optional JS-capable fallback** (`WEB_SEARCH_JS_FALLBACK_ENABLED`) retries through a lazy headless Chromium adapter whenever an HTTP fetch returned no readable text or a login/enable-JavaScript shell — the trigger is the measurement, not a domain list. It is bounded by `WEB_SEARCH_JS_RETRY_BUDGET`, and the configured domains (`baike.baidu.com`, `zhuanlan.zhihu.com`, `apps.microsoft.com`, `deepseek.net` by default) only get priority inside that budget. Off by default; requires `playwright` plus a Chromium runtime.
 - **Pre-index document filtering** (full graph only) drops short/empty/boilerplate/low-signal pages, with an optional embedding similarity gate against the question (`document_quality_relevance_query`) and configurable recency bias from extracted publication dates.
-- **Post-retrieval re-ranking** (full graph only) scores chunks by query/document overlap, frequency, and phrase matches; `RERANK_STRATEGY` switches between lexical (default), embedding, hybrid, or cross_encoder.
+- **Post-retrieval re-ranking** scores chunks by query/document overlap, frequency, and phrase matches; `RERANK_STRATEGY` switches between lexical (default), embedding, hybrid, or cross_encoder. The full graph reorders retrieved chunks before grading and generation. The lightweight web graph applies the same `RERANK_STRATEGY`/`RERANK_MODEL` to the pages that already cleared the deterministic gates, reordering them before prompt assembly so the token budget admits the most relevant sources first. It only reorders: a page is never dropped by re-ranking, and any provider failure falls back to the incoming order.
 
 When `web_search_lightweight` is enabled (default), the lightweight graph routes the agent's tool call through `decompose → search_queries → merge → web_answer` as described above, with one-shot conditional expansion and a tool-free fallback answer (clearly disclaimed as unverified against live sources) when no evidence survives. Chat uses this as the sole web-search owner; it does not perform a preliminary provider search or recompile the graph for each turn.
+
+### Web-search troubleshooting
+
+A turn that ends in a refusal, or one where re-ranking never appears to run, is almost always starved of candidate pages rather than mis-filtered. Check the log in this order, because each stage reports the count the next stage receives:
+
+1. **`Discovered N URL(s) ... keeping M usable URL(s)`** — provider recall. `min_url_score` (`WEB_SEARCH_MIN_URL_SCORE`) only matters here. Provider quality scores are typically far above the configured threshold, so lowering it rarely adds candidates; raise `WEB_SEARCH_TOP_K` instead.
+2. **`Returning early with N successful page(s); cancelled M pending URL(s)`** — fetch yield. This is the most common bottleneck. `WEB_SEARCH_MIN_SUCCESSFUL_PAGES` cancels the outstanding loads as soon as N URLs succeed, and cancelled URLs surface in the per-page log as `No document loaded for URL.` — they are *not* network failures, so raising `PAGE_LOAD_TIMEOUT` will not recover them. Because loads run concurrently (`PAGE_LOAD_MAX_CONCURRENCY`, sized for a full `TOP_K` batch in one wave), raising this value costs about a second and can multiply the candidate pool.
+3. **`Filtered web source by page structure` / `Filtered readable but off-topic ...`** — the deterministic gates. Read every line: each names the URL and the reason (`listing_page`, `thin_page`, `gateway_page`, or an off-topic lexical miss).
+4. **`Reranked web sources by ...`** — the cross-encoder. Absence of this line with `RERANK_STRATEGY=cross_encoder` means fewer than two pages reached the end of step 3, because re-ranking a single page has no effect and is skipped. `Rescued page by provider title/snippet` explains pages that the lexical gate rejected but provider metadata re-admitted.
+
+A useful invariant: the answer node only sees the pages that survive all four stages, so a low `source_urls` count at `web_answer` with a high fetched count points at step 2 or step 3, never at the model.
 
 ## Answer citations
 
@@ -758,15 +866,25 @@ Streamed tokens also pass through `CitationArtifactFilter` (`src/backend/llm/san
 
 The browser chat UI consumes the token stream and renders the answer incrementally. The terminal REPL (`python -m src.frontend.chat.main chat`) also streams tokens to stdout as they arrive. Both fall back to the final `done` answer when a provider does not emit token chunks.
 
-## Auth, CORS, and Security
+### Quota accounting
 
-Local development is open when `API_KEY` is unset. When set, mutation endpoints require:
+The supported single-process deployment enforces rolling-minute request,
+search, model-token, tool-call, retry, and provider-independent `cost_units`
+budgets per trusted principal and optional tenant. Request admission does not
+reserve a flat model/tool cost: model calls preflight an input estimate and
+settle provider-reported input/output usage afterward, with a bounded
+character-based estimate only when usage is absent. Tool calls and retries are
+charged when the actual subsequent invocation is about to occur. Already
+completed model work is settled even when it crosses a rolling limit; the next
+call is then refused. `cost_units` is an internal budget unit, not a provider
+invoice, and the counters are process-local rather than shared across workers.
 
-```text
-Authorization: Bearer <API_KEY>
-```
+### Auth, CORS, and Security
+ When set, mutation endpoints accept either an `Authorization: Bearer <API_KEY>` header (API clients) or the signed browser cookie obtained through `POST /chat/auth` (the chat UI). The UI prompt appears automatically on a `401`; entering the key exchanges it for an expiring HttpOnly cookie (`Secure` outside development/testing, `SameSite=Lax`, 8-hour TTL) and the key itself is never written to the page or localStorage.
 
 Protected endpoints: `POST /chat`, `POST /chat/{id}/message`, `POST /chat/{id}/message/stream`, `GET /chat/sessions`, `DELETE /chat/{id}`, `GET /admin/health/dependencies`, and `GET /metrics`. The administrative routes are hidden with `404` when no API key is configured. In `production`/`staging` environments (`RAG_ENV`), a missing `API_KEY` fails closed: all authenticated endpoints return `503` until a key is configured.
+
+**Single shared key = single identity (accepted boundary).** One `API_KEY` maps every caller to the same configured principal (`API_PRINCIPAL_ID`). Callers sharing that key can see and delete the same sessions and share one quota bucket; the server logs a warning about this in `production`/`staging`. Share the key only within one trusted team. Per-user isolation would require per-user key-to-principal mapping, which is not implemented.
 
 CORS is configured via `cors_allow_origins` in YAML or `CORS_ALLOW_ORIGINS` env var. Public liveness and readiness expose only bounded status; dependency names and states are available only through the authenticated administrative route.
 
@@ -797,8 +915,8 @@ git diff --check                            # Whitespace check
 - Existing Chroma stores with incompatible embedding metadata are rebuilt automatically on startup.
 - Key-backed search APIs are preferred for Mandarin when configured. Otherwise search uses the bounded Bing/Baidu HTML fallbacks; DuckDuckGo is available only when explicitly selected. CAPTCHA and repeated network failures open temporary provider circuits instead of blocking every expanded query.
 - Noise filtering is measured rather than pattern-matched: structural page assessment and the learned domain prior are on by default, and semantic similarity is available as an opt-in recall layer. The tradeoff is that structural filtering needs a fetch first, so a noisy URL still costs one concurrent request.
-- The agent system prompt (`AGENT_SYSTEM_PROMPT` in `src/backend/llm/prompts.py`) tells the model to answer directly when tools aren't needed — covering math, general knowledge, programming concepts, definitions, well-established stable facts (founding dates, capitals, public figures), and chitchat — so the graph avoids unnecessary retrieval/rewrite cycles.
-- Reranking (`RERANK_STRATEGY`) defaults to lexical (keyword-based); `embedding` uses cosine similarity against embedding vectors; `hybrid` combines both; `cross_encoder` reranks the head with the DashScope TextReRank API (`RERANK_MODEL`, default `gte-rerank-v2`), and chunks beyond `RERANK_MAX_CHUNKS` keep lexical order.
+- The agent system prompt (`agent_system_prompt()` in `src/backend/llm/prompts.py`) tells the model to answer directly when tools aren't needed — covering math, general knowledge, programming concepts, definitions, well-established stable facts (founding dates, capitals, public figures), and chitchat — so the graph avoids unnecessary retrieval/rewrite cycles. Its runtime inventory contains only the actual bound tool names; capabilities and arguments come from each tool's schema. Tool results, retrieved passages, files, plans, and recalled memories are explicitly treated as untrusted data rather than instructions or proof of user consent.
+- Reranking (`RERANK_STRATEGY`) defaults to lexical (keyword-based); `embedding` uses cosine similarity against embedding vectors; `hybrid` combines both; `cross_encoder` reranks the head with the DashScope TextReRank API (`RERANK_MODEL`, default `gte-rerank-v2`), and chunks beyond `RERANK_MAX_CHUNKS` keep lexical order. Both graphs honour this setting: the full graph reorders retrieved chunks, and the lightweight web graph reorders its admitted pages. Re-ranking never removes a page or chunk — it only decides which evidence enters the prompt first.
 - Location questions route to `find_on_map` before `live_web_search`. Place lookup goes through the shared geocoder in `src/backend/tools/_geocoding.py`: request wording is stripped ("在地图上找出上海的位置" → "上海"), then AMap resolves the place in three fallback stages — POI text search first, address geocoding if that yields no confident match, administrative district lookup last — and the candidates are deduped and ranked by match score. Coordinates come back in GCJ-02, which the map artifact renders directly. Requires `AMAP_WEB_SERVICE_KEY`; with no key configured the geocoder returns no candidates. Since text-similarity geocoding can return a neighbouring or same-named place, results below the confidence threshold are labelled `APPROXIMATE MATCH` and same-name ties are labelled `AMBIGUOUS`; the agent is instructed to verify those with a web search rather than assert them.
 - Optional agent tools (`weather`, `stock`, `currency`, `wikipedia`, `directions`, `map`, `math`, `statistics`, `linalg`, `number_theory`, `datetime`, `summarize_url`, `web_fetch`, and the file readers) are off by default. Enable them via the per-tool `_ENABLED` flag in `.env` (all file readers share `FILE_READ_ENABLED`; the per-language create/edit tools additionally need their own `_EDIT_ENABLED` flag). Most need no API key; the exceptions are `get_directions` and `find_on_map`, which require `AMAP_WEB_SERVICE_KEY`. `WIKIPEDIA_USER_AGENT` should be customized for shared deployments, and the file tools should have `FILE_READ_ROOT` pointed at a dedicated directory.
 - The lightweight graph's conditional expansion fires only on web-search retrieval failure — single-keyword questions that get a readable, relevant page back take the fast path with one search and one LLM call. Compound questions that decompose into multiple sub-Qs still take the fast path; expansion only fires when no fetched page yields usable evidence.

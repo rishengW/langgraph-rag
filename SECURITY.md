@@ -52,16 +52,40 @@ appropriate for the indexed source material.
 
 API-key authentication is available for mutation endpoints when `API_KEY` is
 set. Local development remains open when it is unset, so configure `API_KEY`
-before exposing the QA or chat APIs outside a trusted workstation.
+before exposing the QA or chat APIs outside a trusted workstation. API clients
+use `Authorization: Bearer`; the browser chat UI logs in through `POST /chat/auth`
+and receives an expiring, signed, HttpOnly cookie instead of storing the key in
+the page. In `production`/`staging` the cookie is `Secure`.
+
+**Shared-key identity boundary (accepted design).** Authentication uses one
+server-wide key mapped to one configured principal (`API_PRINCIPAL_ID`). This
+does not provide per-person isolation: every caller authenticated with the key
+can list, open, and delete every session, and all usage shares one quota bucket.
+Notify the log at startup in `production`/`staging` says the same. Treat the key
+as a whole-deployment credential and share it only within one trust boundary.
+Deployments that need separate users or tenants require a different
+authentication design (per-user key-to-principal mapping), which this release
+does not implement.
 
 CORS is configurable through `cors_allow_origins` in YAML or
 `CORS_ALLOW_ORIGINS` in the environment. Keep the allowed-origin list scoped to
 known clients in shared or production deployments.
 
-Dependency scanning is not configured yet. Before production use, add Dependabot
-or a `pip-audit` workflow and triage vulnerabilities in the LangChain, FastAPI,
-Chroma, and DashScope dependency chain.
+CI runs `pip-audit` against the runtime and development requirement files, but
+that step is currently advisory (`continue-on-error: true`), not a release-blocking
+vulnerability gate. Before production use, triage vulnerabilities in the
+LangChain, FastAPI, Chroma, and DashScope dependency chain and decide whether the
+step can become mandatory; Dependabot/Renovate update automation is not configured.
 
-See `SSL_FIX.md` for local certificate verification troubleshooting. Disabling
-SSL verification should remain a local workaround only, not a production
-default.
+Secret-like assignments are screened before long-term memory is persisted, and
+tool outputs are redacted before they reach the model. Both paths recognize
+quoted JSON keys and provider-prefixed names such as `DASHSCOPE_API_KEY`; avoid
+putting credentials in prompts or tool arguments regardless. Request-timing and
+MCP observability logs use the same redactor for exception text, including
+bearer tokens and URL credentials; redaction never falls back to the raw message.
+
+`DISABLE_SSL_VERIFY=true` is a development/testing-only troubleshooting switch.
+Loading settings in `production` or `staging` with this switch enabled fails
+closed before the process-wide SSL patch or CA-bundle environment changes are
+applied. It is not a supported way to bypass production certificate validation;
+install the appropriate trusted CA certificate instead.

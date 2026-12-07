@@ -9,6 +9,7 @@ from langchain_core.messages import AIMessage
 
 from src.frontend.api.dependencies import initialize_chat_app_state
 from src.frontend.api.models import StartChatRequest
+from src.frontend.api.auth import UI_AUTH_COOKIE_NAME
 from src.frontend.chat import api as chat_api
 
 
@@ -28,6 +29,59 @@ def test_state_initializers_preserve_existing_lock_and_registry(mock_settings):
     assert app.state.config is mock_settings
     assert app.state.session_registry is registry
     assert app.state.chat_graph_factory_lock is graph_factory_lock
+
+
+def test_chat_auth_endpoints_set_and_clear_http_only_cookie(monkeypatch, isolated_settings):
+    settings = isolated_settings(
+        source_urls=["https://chat-default.test"],
+        web_search_enabled=False,
+        api_key="secret-key",
+    )
+    monkeypatch.setattr(chat_api, "load_settings", lambda: settings)
+    monkeypatch.setattr(chat_api, "build_chat_graph", lambda *args, **kwargs: SimpleNamespace())
+    monkeypatch.setenv("RAG_ENV", "development")
+
+    with TestClient(chat_api.create_app()) as client:
+        status_before = client.get("/chat/auth")
+        assert status_before.json() == {"authentication_required": True, "authenticated": False}
+
+        denied = client.post("/chat/auth", json={"api_key": "wrong-key"})
+        assert denied.status_code == 401
+        assert UI_AUTH_COOKIE_NAME not in client.cookies
+
+        accepted = client.post("/chat/auth", json={"api_key": "secret-key"})
+        assert accepted.status_code == 200
+        set_cookie = accepted.headers["set-cookie"]
+        assert UI_AUTH_COOKIE_NAME in set_cookie
+        assert "HttpOnly" in set_cookie
+        assert "Secure" not in set_cookie  # development permits local HTTP login
+        assert "samesite=lax" in set_cookie.lower()
+
+        status_after = client.get("/chat/auth")
+        assert status_after.json() == {"authentication_required": True, "authenticated": True}
+
+        logout = client.post("/chat/auth/logout")
+        assert logout.status_code == 200
+
+
+def test_production_shared_key_mode_logs_identity_boundary(
+    monkeypatch, isolated_settings, caplog
+):
+    settings = isolated_settings(
+        source_urls=["https://chat-default.test"],
+        web_search_enabled=False,
+        api_key="shared-key",
+    )
+    monkeypatch.setattr(chat_api, "load_settings", lambda: settings)
+    monkeypatch.setattr(chat_api, "build_chat_graph", lambda *args, **kwargs: SimpleNamespace())
+    monkeypatch.setenv("RAG_ENV", "production")
+
+    with caplog.at_level("WARNING"):
+        with TestClient(chat_api.create_app()) as client:
+            assert client.get("/health").status_code == 200
+
+    assert "Shared API-key identity mode" in caplog.text
+    assert "not isolated" in caplog.text
 
 
 def test_chat_app_uses_app_state_session_registry(monkeypatch, isolated_settings):
@@ -78,8 +132,8 @@ def test_chat_app_uses_app_state_session_registry(monkeypatch, isolated_settings
         history = client.get(f"/chat/{thread_id}/history")
         assert history.status_code == 200
         assert history.json()["turns"] == [
-            {"role": "user", "content": "Hello", "artifacts": []},
-            {"role": "assistant", "content": "chat answer", "artifacts": []},
+            {"role": "user", "content": "Hello", "artifacts": [], "attachments": []},
+            {"role": "assistant", "content": "chat answer", "artifacts": [], "attachments": []},
         ]
 
         deleted = client.delete(f"/chat/{thread_id}")

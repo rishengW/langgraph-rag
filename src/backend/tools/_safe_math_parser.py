@@ -22,9 +22,16 @@ from __future__ import annotations
 
 import ast
 import operator
+from math import isfinite
 from typing import Any
 
 MAX_EXPRESSION_CHARS = 500
+MAX_AST_NODES = 128
+MAX_AST_DEPTH = 32
+MAX_INTEGER_DIGITS = 256
+MAX_POWER_EXPONENT = 1024
+MAX_FACTORIAL_ARGUMENT = 1000
+MAX_BINOMIAL_ARGUMENT = 10_000
 
 # name -> sympy attribute; "ln"/"ceil" are aliases kept for user convenience.
 _FUNCTION_NAMES = {
@@ -119,14 +126,30 @@ def parse_math_expression(text: str, *, variable: str = "x") -> Any:
     }
     functions = {name: getattr(sympy, attr) for name, attr in _FUNCTION_NAMES.items()}
     var_name = variable.strip() or "x"
+    if len(var_name) > 64:
+        raise MathExpressionError("variable name is too long")
+    node_count = 0
 
-    def _walk(node: ast.AST) -> Any:
+    def _walk(node: ast.AST, depth: int = 0) -> Any:
+        nonlocal node_count
+        node_count += 1
+        if node_count > MAX_AST_NODES:
+            raise MathExpressionError(f"expression has more than {MAX_AST_NODES} nodes")
+        if depth > MAX_AST_DEPTH:
+            raise MathExpressionError(f"expression nesting exceeds {MAX_AST_DEPTH} levels")
+
         if isinstance(node, ast.Constant):
             value = node.value
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 raise MathExpressionError(
                     f"unsupported literal {value!r}; only numbers are allowed"
                 )
+            if isinstance(value, int) and len(str(abs(value))) > MAX_INTEGER_DIGITS:
+                raise MathExpressionError(
+                    f"integer literals are limited to {MAX_INTEGER_DIGITS} digits"
+                )
+            if isinstance(value, float) and not isfinite(value):
+                raise MathExpressionError("non-finite float literals are not allowed")
             return sympy.Integer(value) if isinstance(value, int) else sympy.Float(value)
 
         if isinstance(node, ast.Name):
@@ -143,12 +166,17 @@ def parse_math_expression(text: str, *, variable: str = "x") -> Any:
             return sympy.Symbol(name)
 
         if isinstance(node, ast.BinOp) and type(node.op) in _BINOPS:
-            left = _walk(node.left)
-            right = _walk(node.right)
+            left = _walk(node.left, depth + 1)
+            right = _walk(node.right, depth + 1)
+            if isinstance(node.op, ast.Pow) and getattr(right, "is_Integer", False):
+                if abs(int(right)) > MAX_POWER_EXPONENT:
+                    raise MathExpressionError(
+                        f"integer exponents are limited to +/-{MAX_POWER_EXPONENT}"
+                    )
             return _BINOPS[type(node.op)](left, right)
 
         if isinstance(node, ast.UnaryOp) and type(node.op) in _UNARYOPS:
-            return _UNARYOPS[type(node.op)](_walk(node.operand))
+            return _UNARYOPS[type(node.op)](_walk(node.operand, depth + 1))
 
         if isinstance(node, ast.Call):
             if node.keywords:
@@ -163,7 +191,9 @@ def parse_math_expression(text: str, *, variable: str = "x") -> Any:
                 raise MathExpressionError(
                     f"function {fname!r} is not allowed; supported: {sorted(_FUNCTION_NAMES)}"
                 )
-            return fn(*[_walk(arg) for arg in node.args])
+            args = [_walk(arg, depth + 1) for arg in node.args]
+            _validate_function_arguments(fname, args)
+            return fn(*args)
 
         raise MathExpressionError(
             f"syntax element {type(node).__name__} is not allowed in math expressions"
@@ -172,8 +202,35 @@ def parse_math_expression(text: str, *, variable: str = "x") -> Any:
     return _walk(tree.body)
 
 
+def _validate_function_arguments(name: str, args: list[Any]) -> None:
+    """Bound eager special-function evaluation before calling into SymPy."""
+
+    if name in {"factorial", "gamma"} and args:
+        value = args[0]
+        if getattr(value, "is_Integer", False) and abs(int(value)) > MAX_FACTORIAL_ARGUMENT:
+            raise MathExpressionError(
+                f"{name} integer arguments are limited to +/-{MAX_FACTORIAL_ARGUMENT}"
+            )
+    if name == "binomial":
+        for value in args:
+            if getattr(value, "is_Integer", False) and abs(int(value)) > MAX_BINOMIAL_ARGUMENT:
+                raise MathExpressionError(
+                    f"binomial integer arguments are limited to +/-{MAX_BINOMIAL_ARGUMENT}"
+                )
+    if name == "root" and len(args) > 1:
+        degree = args[1]
+        if getattr(degree, "is_Integer", False) and abs(int(degree)) > MAX_POWER_EXPONENT:
+            raise MathExpressionError(f"root degree is limited to +/-{MAX_POWER_EXPONENT}")
+
+
 __all__ = [
+    "MAX_AST_DEPTH",
+    "MAX_AST_NODES",
+    "MAX_BINOMIAL_ARGUMENT",
     "MAX_EXPRESSION_CHARS",
+    "MAX_FACTORIAL_ARGUMENT",
+    "MAX_INTEGER_DIGITS",
+    "MAX_POWER_EXPONENT",
     "MathExpressionError",
     "parse_math_expression",
 ]

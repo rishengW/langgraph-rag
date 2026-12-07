@@ -12,6 +12,7 @@ from langchain_core.messages import AIMessage
 from src.backend.graph.artifacts import normalize_file_artifact
 from src.backend.tools import build_text_file_tool, build_word_tool
 from src.backend.tools.excel_edit import XLSX_MIME_TYPE, ExcelEditOperation, edit_excel
+from src.backend.tools.pdf_create import PdfContentBlock, create_pdf_document
 from src.backend.tools.text_edit import TextEditOperation, create_text_file, edit_text_file
 from src.backend.tools.word_edit import WordEditOperation, edit_word_document
 from src.frontend.chat import api as chat_api
@@ -62,6 +63,7 @@ def _client(
     *,
     word_edit_enabled: bool = False,
     text_edit_enabled: bool = False,
+    pdf_edit_enabled: bool = False,
     powerpoint_edit_enabled: bool = False,
     excel_edit_enabled: bool = False,
 ):
@@ -71,6 +73,7 @@ def _client(
         file_read_enabled=True,
         word_edit_enabled=word_edit_enabled,
         text_edit_enabled=text_edit_enabled,
+        pdf_edit_enabled=pdf_edit_enabled,
         powerpoint_edit_enabled=powerpoint_edit_enabled,
         excel_edit_enabled=excel_edit_enabled,
         file_read_root=str(tmp_path / "files"),
@@ -617,6 +620,40 @@ def test_create_text_artifact_download_and_cleanup(
         download = client.get(artifact["url"])
         assert download.status_code == 200
         assert download.content == b"first\nsecond\n"
+        assert client.delete(f"/chat/{thread_id}").status_code == 200
+        assert not session_root.exists()
+
+
+def test_create_pdf_artifact_download_and_cleanup(
+    monkeypatch,
+    isolated_settings,
+    tmp_path,
+):
+    client, settings = _client(
+        monkeypatch,
+        isolated_settings,
+        tmp_path,
+        pdf_edit_enabled=True,
+    )
+    with client:
+        thread_id = _start_thread(client)
+        session_root = chat_api.session_upload_dir(settings, thread_id)
+        created = create_pdf_document(
+            "report",
+            blocks=[PdfContentBlock(kind="paragraph", text="PDF download test")],
+            session_root=session_root,
+            file_root=Path(settings.file_read_root),
+            max_bytes=settings.file_read_max_bytes,
+            thread_id=thread_id,
+        )
+        assert created.artifact is not None, created.content
+        artifact = normalize_file_artifact(created.artifact)
+        assert artifact is not None
+        assert artifact["filename"] == "report.pdf"
+        download = client.get(artifact["url"])
+        assert download.status_code == 200
+        assert download.headers["content-type"].startswith("application/pdf")
+        assert download.content.startswith(b"%PDF-")
         assert client.delete(f"/chat/{thread_id}").status_code == 200
         assert not session_root.exists()
 

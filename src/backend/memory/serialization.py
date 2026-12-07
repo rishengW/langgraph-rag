@@ -31,8 +31,9 @@ _REQUIRED_STRING_FIELDS = ("id", "content", "scope")
 class CorruptDocumentError(ValueError):
     """The file is not usable as a memory document and cannot be salvaged.
 
-    Raised only for a whole-document failure (unparseable JSON, or a top-level
-    value that is not an object). Individual bad records are skipped instead.
+    Raised for a whole-document failure (unparseable JSON, a top-level value
+    that is not an object, or an unsupported schema version). Individual bad
+    records are skipped instead.
     """
 
 
@@ -73,11 +74,13 @@ def parse_document(
 
     version = payload.get("version")
     if not _is_readable_version(version):
-        warnings.append(
-            f"memory store version {version!r} is not readable by schema "
-            f"version {SCHEMA_VERSION}; ignoring all records"
+        # Never turn an unsupported document into an empty current-version
+        # document. The store quarantines the original bytes before any new
+        # write; treating it as empty here would destroy them on the next save.
+        raise CorruptDocumentError(
+            f"memory store version {version!r} is not supported by schema "
+            f"version {SCHEMA_VERSION}; refusing to read or replace it"
         )
-        return MemoryDocument.empty(fallback_updated_at), warnings
 
     doc_updated_at = payload.get("updated_at")
     if not isinstance(doc_updated_at, str) or not doc_updated_at.strip():

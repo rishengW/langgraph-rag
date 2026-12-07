@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from src.backend.mcp.providers import BuiltinToolProvider
 from src.backend.tools import (
     build_currency_tool,
     build_datetime_tool,
@@ -67,6 +68,19 @@ def test_weather_tool_uses_city_geocoding_and_formats_forecast():
     assert "| Date | Range | Conditions |" in result
     assert "| 2026-06-12 | 22.0C-30.0C | partly cloudy |" in result
     assert calls[1][1]["params"]["forecast_days"] == 1
+
+
+def test_weather_tool_description_bounds_location_and_timeout_retries():
+    tool = build_weather_tool(Settings(dashscope_api_key="test-key"))
+    city_description = tool.get_input_schema().model_json_schema()["properties"]["city"][
+        "description"
+    ]
+
+    assert "Chinese names may return no match" in tool.description
+    assert "English place name or exact coordinates" in tool.description
+    assert "do not retry with alternate spellings or coordinates" in tool.description
+    assert "may return no match for Chinese names" in city_description
+    assert "retry once with an English place name" in city_description
 
 
 def test_currency_tool_converts_with_frankfurter_rate():
@@ -161,6 +175,15 @@ def test_tool_builders_expose_expected_names():
     assert build_statistics_tool(settings).name == "compute_statistics"
     assert build_linalg_tool(settings).name == "linear_algebra"
     assert build_number_theory_tool(settings).name == "number_theory"
+
+
+def test_datetime_tool_is_registered_with_execute_risk():
+    settings = Settings(dashscope_api_key="test-key", datetime_enabled=True)
+
+    entries = BuiltinToolProvider(settings).entries()
+    risks = {tool.name: descriptor.risk_level for tool, descriptor in entries}
+
+    assert risks["calculate_datetime"] == "execute"
 
 
 def test_math_tool_computes_limit():

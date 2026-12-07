@@ -97,8 +97,10 @@ def test_recall_schema_rejects_bad_query(query):
 
 def test_forget_schema_allows_either_parameter():
     assert ForgetMemoryInput().memory_id is None
+    assert ForgetMemoryInput().allow_multiple is False
     assert ForgetMemoryInput(memory_id="a" * 32).query is None
     assert ForgetMemoryInput(query="units").memory_id is None
+    assert ForgetMemoryInput(query="units", allow_multiple=True).allow_multiple is True
 
 
 def test_forget_schema_rejects_an_over_long_id():
@@ -136,7 +138,7 @@ def test_expected_argument_sets(tools):
 
     assert set(save.args) == {"content", "category", "tags", "scope"}
     assert set(recall.args) == {"query"}
-    assert set(forget.args) == {"memory_id", "query"}
+    assert set(forget.args) == {"memory_id", "query", "allow_multiple"}
 
 
 # ---- thread id injection ---------------------------------------------------
@@ -216,6 +218,24 @@ def test_forget_by_query_reports_the_deletion(tools):
 
     assert not result.startswith(FAILURE_MARKER)
     assert "Deleted 1 memory" in result
+
+
+def test_forget_tool_requires_explicit_opt_in_for_multiple_matches(tools, store):
+    save, _, forget = tools
+    save.invoke({"content": "metric units preferred"}, config=CONFIG)
+    save.invoke({"content": "metric charts preferred"}, config=CONFIG)
+
+    refused = forget.invoke({"query": "metric"}, config=CONFIG)
+
+    assert refused.startswith(FAILURE_MARKER)
+    assert len(store.read()) == 2
+
+    accepted = forget.invoke(
+        {"query": "metric", "allow_multiple": True}, config=CONFIG
+    )
+
+    assert "Deleted 2 memories" in accepted
+    assert store.read() == ()
 
 
 # ---- failures are marked, and nothing raises -------------------------------

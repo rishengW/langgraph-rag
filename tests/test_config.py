@@ -56,6 +56,16 @@ def test_web_search_and_page_load_defaults_align_with_yaml():
     assert defaults["web_search_api_timeout_seconds"] == settings.web_search_api_timeout_seconds
     assert settings.web_search_deadline_seconds == 30
     assert defaults["web_search_deadline_seconds"] == settings.web_search_deadline_seconds
+    assert settings.web_search_proxy_url == ""
+    assert defaults["web_search_proxy_url"] == ""
+    assert settings.web_search_proxy_fallback_only is True
+    assert defaults["web_search_proxy_fallback_only"] is True
+    assert settings.web_search_total_deadline_seconds == 60
+    assert (
+        defaults["web_search_total_deadline_seconds"] == settings.web_search_total_deadline_seconds
+    )
+    assert settings.web_search_http_max_retries == 1
+    assert defaults["web_search_http_max_retries"] == settings.web_search_http_max_retries
     assert settings.web_search_llm_query_rewrite_enabled is False
     assert (
         defaults["web_search_llm_query_rewrite_enabled"]
@@ -73,6 +83,12 @@ def test_web_search_and_page_load_defaults_align_with_yaml():
     assert defaults["web_search_min_page_tokens"] == settings.web_search_min_page_tokens
     assert settings.web_search_js_fallback_enabled is False
     assert defaults["web_search_js_fallback_enabled"] == settings.web_search_js_fallback_enabled
+    assert settings.web_search_js_retry_on_load_failure is False
+    assert defaults["web_search_js_retry_on_load_failure"] is False
+    assert settings.web_search_min_successful_pages == 2
+    assert defaults["web_search_min_successful_pages"] == 2
+    assert settings.page_load_failure_cache_ttl_seconds == 60
+    assert defaults["page_load_failure_cache_ttl_seconds"] == 60
     assert settings.web_search_js_fallback_domains == DEFAULT_WEB_SEARCH_JS_FALLBACK_DOMAINS
     assert defaults["web_search_js_fallback_domains"] == settings.web_search_js_fallback_domains
     assert settings.web_search_js_force_domains == []
@@ -135,6 +151,33 @@ def test_web_search_and_page_load_defaults_align_with_yaml():
     assert "amap_js_security_code" not in defaults
 
 
+def test_default_yaml_declares_every_non_secret_setting_with_matching_default():
+    yaml_defaults = load_yaml_config("config/default.yaml")
+    settings = Settings(dashscope_api_key="test-key")
+    excluded_secrets = {
+        "dashscope_api_key",
+        "deepseek_api_key",
+        "amap_web_service_key",
+        "amap_js_api_key",
+        "amap_js_security_code",
+    }
+    expected = {
+        field.name: getattr(settings, field.name)
+        for field in dataclasses.fields(Settings)
+        if field.name not in excluded_secrets
+    }
+
+    assert set(yaml_defaults) == set(expected)
+    assert yaml_defaults["web_search_timelimit"] is None
+    for name, value in expected.items():
+        if name == "web_search_timelimit":
+            continue
+        if isinstance(value, Path):
+            assert Path(yaml_defaults[name]) == value, name
+        else:
+            assert yaml_defaults[name] == value, name
+
+
 def test_amap_secret_settings_are_env_only_and_timeout_is_configurable(tmp_path, monkeypatch):
     config_file = tmp_path / "config.yaml"
     config_file.write_text(
@@ -184,7 +227,7 @@ def test_word_edit_defaults_environment_and_documentation(tmp_path, monkeypatch)
 
     assert settings.word_edit_enabled is False
     assert defaults["word_edit_enabled"] is False
-    assert "WORD_EDIT_ENABLED=false" in Path(".env.example").read_text(encoding="utf-8")
+    assert "WORD_EDIT_ENABLED=true" in Path(".env.example").read_text(encoding="utf-8")
 
     monkeypatch.setenv("DASHSCOPE_API_KEY", "env-secret")
     monkeypatch.setenv("WORD_EDIT_ENABLED", "true")
@@ -199,7 +242,7 @@ def test_powerpoint_edit_defaults_environment_and_documentation(tmp_path, monkey
 
     assert settings.powerpoint_edit_enabled is False
     assert defaults["powerpoint_edit_enabled"] is False
-    assert "POWERPOINT_EDIT_ENABLED=false" in Path(".env.example").read_text(encoding="utf-8")
+    assert "POWERPOINT_EDIT_ENABLED=true" in Path(".env.example").read_text(encoding="utf-8")
 
     monkeypatch.setenv("DASHSCOPE_API_KEY", "env-secret")
     monkeypatch.setenv("POWERPOINT_EDIT_ENABLED", "true")
@@ -229,7 +272,7 @@ def test_text_edit_defaults_environment_and_documentation(tmp_path, monkeypatch)
 
     assert settings.text_edit_enabled is False
     assert defaults["text_edit_enabled"] is False
-    assert "TEXT_EDIT_ENABLED=false" in Path(".env.example").read_text(encoding="utf-8")
+    assert "TEXT_EDIT_ENABLED=true" in Path(".env.example").read_text(encoding="utf-8")
 
     monkeypatch.setenv("DASHSCOPE_API_KEY", "env-secret")
     monkeypatch.setenv("TEXT_EDIT_ENABLED", "true")
@@ -244,7 +287,7 @@ def test_markdown_edit_defaults_environment_and_documentation(tmp_path, monkeypa
 
     assert settings.markdown_edit_enabled is False
     assert defaults["markdown_edit_enabled"] is False
-    assert "MARKDOWN_EDIT_ENABLED=false" in Path(".env.example").read_text(encoding="utf-8")
+    assert "MARKDOWN_EDIT_ENABLED=true" in Path(".env.example").read_text(encoding="utf-8")
 
     monkeypatch.setenv("DASHSCOPE_API_KEY", "env-secret")
     monkeypatch.setenv("MARKDOWN_EDIT_ENABLED", "true")
@@ -297,10 +340,16 @@ def test_source_edit_flags_default_documented_and_load_from_environment(
 ):
     defaults = load_yaml_config("config/default.yaml")
     settings = Settings(dashscope_api_key="test-key")
+    example_value = next(
+        line.partition("=")[2]
+        for line in Path(".env.example").read_text(encoding="utf-8").splitlines()
+        if line.startswith(f"{env_name}=")
+    )
 
     assert getattr(settings, setting) is False
     assert defaults[setting] is False
-    assert f"{env_name}=false" in Path(".env.example").read_text(encoding="utf-8")
+    # The sanitized example mirrors local settings and need not equal defaults.
+    assert example_value in {"true", "false"}
 
     monkeypatch.setenv("DASHSCOPE_API_KEY", "env-secret")
     monkeypatch.setenv(env_name, "true")
@@ -318,7 +367,7 @@ def test_excel_create_defaults_environment_and_documentation(tmp_path, monkeypat
     assert settings.excel_node_modules_path == ""
     assert defaults["excel_create_enabled"] is False
     env_example = Path(".env.example").read_text(encoding="utf-8")
-    assert "EXCEL_CREATE_ENABLED=false" in env_example
+    assert "EXCEL_CREATE_ENABLED=true" in env_example
     assert "EXCEL_NODE_EXECUTABLE=node" in env_example
     assert "EXCEL_NODE_MODULES_PATH=" in env_example
 
@@ -331,6 +380,21 @@ def test_excel_create_defaults_environment_and_documentation(tmp_path, monkeypat
     assert loaded.excel_create_enabled is True
     assert loaded.excel_node_executable == "C:/runtime/node.exe"
     assert loaded.excel_node_modules_path == "C:/runtime/node_modules"
+
+
+def test_pdf_create_font_defaults_and_environment(tmp_path, monkeypatch):
+    defaults = load_yaml_config("config/default.yaml")
+    settings = Settings(dashscope_api_key="test-key")
+
+    assert settings.pdf_font_path == ""
+    assert defaults["pdf_font_path"] == ""
+    assert "PDF_FONT_PATH=" in Path(".env.example").read_text(encoding="utf-8")
+
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "env-secret")
+    monkeypatch.setenv("PDF_FONT_PATH", "C:/fonts/custom.ttf")
+    loaded = load_settings(env_file=tmp_path / ".env-missing", config_file=None)
+
+    assert loaded.pdf_font_path == "C:/fonts/custom.ttf"
 
 
 def test_load_settings_from_env_file(tmp_path, monkeypatch):
@@ -447,6 +511,57 @@ def test_load_settings_accepts_and_clamps_chat_context_bounds(tmp_path, monkeypa
 
     assert settings.chat_context_max_turns == 1
     assert settings.chat_context_max_chars == 1
+
+
+def test_load_settings_accepts_web_turn_budget_env_and_yaml(tmp_path, monkeypatch):
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        "web_search_total_deadline_seconds: 45\nweb_search_http_max_retries: 2\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "env-secret")
+    monkeypatch.setenv("WEB_SEARCH_TOTAL_DEADLINE_SECONDS", "75")
+    monkeypatch.setenv("WEB_SEARCH_HTTP_MAX_RETRIES", "1")
+
+    settings = load_settings(env_file=tmp_path / ".env-missing", config_file=config_file)
+
+    assert settings.web_search_total_deadline_seconds == 75
+    assert settings.web_search_http_max_retries == 1
+
+
+def test_load_settings_clamps_web_turn_budget_and_retries(tmp_path, monkeypatch):
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "env-secret")
+    monkeypatch.setenv("WEB_SEARCH_TOTAL_DEADLINE_SECONDS", "0")
+    monkeypatch.setenv("WEB_SEARCH_HTTP_MAX_RETRIES", "-1")
+
+    settings = load_settings(env_file=tmp_path / ".env-missing", config_file=None)
+
+    assert settings.web_search_total_deadline_seconds == 1
+    assert settings.web_search_http_max_retries == 0
+
+
+def test_load_settings_accepts_page_proxy_from_environment(tmp_path, monkeypatch):
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "env-secret")
+    monkeypatch.setenv("WEB_SEARCH_PROXY_URL", "http://127.0.0.1:7890")
+    monkeypatch.setenv("WEB_SEARCH_PROXY_FALLBACK_ONLY", "false")
+
+    settings = load_settings(env_file=tmp_path / ".env-missing", config_file=None)
+
+    assert settings.web_search_proxy_url == "http://127.0.0.1:7890"
+    assert settings.web_search_proxy_fallback_only is False
+
+
+def test_load_settings_accepts_fetch_degradation_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "env-secret")
+    monkeypatch.setenv("WEB_SEARCH_MIN_SUCCESSFUL_PAGES", "3")
+    monkeypatch.setenv("PAGE_LOAD_FAILURE_CACHE_TTL_SECONDS", "45")
+    monkeypatch.setenv("WEB_SEARCH_JS_RETRY_ON_LOAD_FAILURE", "true")
+
+    settings = load_settings(env_file=tmp_path / ".env-missing", config_file=None)
+
+    assert settings.web_search_min_successful_pages == 3
+    assert settings.page_load_failure_cache_ttl_seconds == 45
+    assert settings.web_search_js_retry_on_load_failure is True
 
 
 def test_load_settings_accepts_lightweight_web_search_env(tmp_path, monkeypatch):

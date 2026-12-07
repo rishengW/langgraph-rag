@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Hashable
+from time import time
 from typing import Any
 
 from langgraph.graph import END
@@ -46,6 +47,7 @@ def route_direct_fetch(state: Any) -> str:
     if state.get("direct_fetch_urls"):
         return "merge"
     return "agent"
+
 
 # REFACTOR: After ``web_answer`` runs, decide whether to terminate the
 # lightweight graph (the fetched pages grounded a real answer), retry via
@@ -166,6 +168,8 @@ def route_after_web_answer_with_fallback(
     """
 
     result = route_after_web_answer(state)
+    if result == "expand" and _web_turn_deadline_exceeded(state):
+        return "fallback_answer"
     if result == "expand":
         return result
     if _state_bool(state, "web_answer_no_readable_content") and _state_bool(
@@ -175,6 +179,15 @@ def route_after_web_answer_with_fallback(
     if planning_enabled:
         return "answer_self_critique"
     return result
+
+
+def _web_turn_deadline_exceeded(state: Any) -> bool:
+    raw = state.get("web_turn_deadline_at") if isinstance(state, dict) else None
+    try:
+        deadline = float(raw or 0)
+    except (TypeError, ValueError):
+        return False
+    return deadline > 0 and deadline <= time()
 
 
 def _state_messages(state: Any) -> list[Any]:

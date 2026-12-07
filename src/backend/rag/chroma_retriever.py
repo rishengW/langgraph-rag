@@ -187,7 +187,7 @@ def _unlink_with_retry(path: Path, max_retries: int = 10, delay: float = 1.0) ->
         lambda: path.unlink(missing_ok=True),
         max_retries=max_retries,
         base_delay=delay,
-        retryable=lambda exc: isinstance(exc, (PermissionError, OSError)),
+        retryable=lambda exc: isinstance(exc, PermissionError | OSError),
         log_label=f"remove {path}",
     )
 
@@ -456,10 +456,7 @@ class ChromaRetriever:
         except Exception as exc:
             raise RuntimeError(f"could not add chunks to the vector store: {exc}") from exc
 
-        if (
-            parent_docstore_additions is not None
-            and self.settings.hierarchical_chunking_enabled
-        ):
+        if parent_docstore_additions is not None and self.settings.hierarchical_chunking_enabled:
             # persist_docstore writes the WHOLE store, so merge the additions
             # into the loaded docstore first — persisting the additions alone
             # would drop every previously indexed parent.
@@ -468,9 +465,7 @@ class ChromaRetriever:
             if existing is not None:
                 add_documents = getattr(existing, "add_documents", None)
                 if callable(add_documents):
-                    added = list(
-                        getattr(parent_docstore_additions, "docs", {}).values()
-                    )
+                    added = list(getattr(parent_docstore_additions, "docs", {}).values())
                     if added:
                         existing.add_documents(added)
                     merged = existing
@@ -587,6 +582,7 @@ class ChromaRetriever:
                 chunk_context_config=chunk_context_config,
                 chat_model=chunk_context_model,
                 chunk_context_cache=chunk_context_cache,
+                proxy_url=str(getattr(settings, "web_search_proxy_url", "") or ""),
                 hierarchical_config=HierarchicalSplitConfig(
                     parent_chunk_size=settings.hierarchical_parent_chunk_size,
                     child_chunk_size=settings.chunk_size,
@@ -616,6 +612,7 @@ class ChromaRetriever:
                 chunk_context_config=chunk_context_config,
                 chat_model=chunk_context_model,
                 chunk_context_cache=chunk_context_cache,
+                proxy_url=str(getattr(settings, "web_search_proxy_url", "") or ""),
             )
 
         logger.info("BUILD CHROMA VECTORSTORE")
@@ -666,9 +663,7 @@ class ChromaRetriever:
 
         if settings.hierarchical_chunking_enabled:
             docstore = (
-                built_docstore
-                if built_docstore is not None
-                else load_docstore(settings.chroma_dir)
+                built_docstore if built_docstore is not None else load_docstore(settings.chroma_dir)
             )
             if docstore is None:
                 logger.warning(

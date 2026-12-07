@@ -21,6 +21,7 @@ Endpoints
 from __future__ import annotations
 
 import asyncio
+import hmac
 import inspect
 import logging
 import re
@@ -30,7 +31,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Annotated, Any, TypeAlias
 
-from fastapi import Depends, FastAPI, File, Request, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from langchain_core.messages import HumanMessage
@@ -51,9 +52,16 @@ from src.backend.application import (
 from src.backend.graph.builder import build_lightweight_graph
 from src.backend.graph.metrics import MetricsCollector, MetricsSnapshot
 from src.backend.graph.nodes.condense import condense_followup_question
+from src.backend.logging_config import configure_application_logging
 from src.backend.memory.recall import build_turn_messages
 from src.backend.memory.store import get_memory_store
-from src.backend.security import Principal, QuotaBudget, QuotaLimits, QuotaManager
+from src.backend.security import (
+    Principal,
+    QuotaBudget,
+    QuotaLimits,
+    QuotaManager,
+    usage_scope,
+)
 from src.backend.sessions import (
     ChatSession,
     ChatSessionRegistry,
@@ -63,6 +71,7 @@ from src.backend.sessions import (
 )
 from src.backend.web_search import discover_urls_from_web
 from src.config import Settings, load_cors_allow_origins, load_settings
+from src.config.environments import UnknownEnvironmentError, active_environment
 from src.errors import ResourceNotFoundError
 
 from ..api.amap_proxy import (
@@ -73,7 +82,16 @@ from ..api.amap_proxy import (
     build_amap_client_config,
     fetch_amap_proxy_response,
 )
-from ..api.auth import require_admin_api_key, require_principal
+from ..api.auth import (
+    UI_AUTH_COOKIE_NAME,
+    UI_AUTH_MAX_AGE_SECONDS,
+    _configured_api_key,
+    build_ui_auth_token,
+    is_valid_ui_auth_token,
+    require_admin_api_key,
+    require_principal,
+    ui_auth_cookie_is_secure,
+)
 from ..api.dependencies import (
     chat_dependency_health_response,
     chat_readiness_response,
@@ -89,6 +107,7 @@ from ..api.dependencies import (
 )
 from ..api.errors import register_error_handlers
 from ..api.models import (
+    ChatAuthRequest,
     HistoryResponse,
     HistoryTurn,
     MessageRequest,
@@ -101,6 +120,7 @@ from ..api.models import (
     UploadResponse,
 )
 from ..api.streaming import format_sse
+from ..api.upload_security import UploadBodyLimitMiddleware
 from .graph import build_chat_graph
 from .memory_hooks import (
     after_turn,
@@ -597,11 +617,6 @@ def _build_chat_application_service(
         lifecycle=lifecycle,
         turns=turns,
         quotas=quotas,
-        retry_reservation=(
-            settings.dashscope_max_retries
-            + settings.max_rewrites
-            + (settings.planning_max_reflection_retries if settings.planning_enabled else 0)
-        ),
     )
 
 
@@ -641,6 +656,8 @@ def create_app(
     api_port: int = 8001,
     config_file: str | Path | None = None,
 ) -> FastAPI:
+    configure_application_logging()
+
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         from src.deployment import validate_single_instance_deployment
@@ -700,6 +717,19 @@ def create_app(
                 load_settings() if config_file is None else load_settings(config_file=config_file)
             )
             validate_single_instance_deployment()
+            if settings.api_key:
+                try:
+                    environment = active_environment()
+                except UnknownEnvironmentError:
+                    environment = "unknown"
+                if environment in {"production", "staging"}:
+                    logger.warning(
+                        "Shared API-key identity mode: every authenticated caller is "
+                        "principal %r; sessions, history, and quotas are not isolated "
+                        "between different people. Share this key only inside one "
+                        "trust boundary.",
+                        settings.api_principal_id,
+                    )
             metadata_path, checkpoint_path = _session_database_paths(settings)
             storage = SQLiteStorage(metadata_path)
             registry = ChatSessionRegistry(storage=storage)
@@ -753,6 +783,8 @@ def create_app(
         version="1.0.0",
         lifespan=lifespan,
     )
+    # Reject oversized multipart bodies before UploadFile dependencies parse them.
+    app.add_middleware(UploadBodyLimitMiddleware)
     # REFACTOR: Register typed RAG error responses for this app instance.
     register_error_handlers(app)
     cors_origins = (
@@ -850,6 +882,46 @@ def create_app(
             status_code=result.status_code,
             headers={"Cache-Control": "no-store"},
         )
+
+    # ---- browser authentication -----------------------------------------
+    @app.get("/chat/auth")
+    async def chat_auth_status(request: Request) -> JSONResponse:
+        expected_key = _configured_api_key(request)
+        if not expected_key:
+            return JSONResponse({"authentication_required": False, "authenticated": True})
+        authenticated = is_valid_ui_auth_token(
+            request.cookies.get(UI_AUTH_COOKIE_NAME, ""), expected_key
+        )
+        return JSONResponse(
+            {"authentication_required": True, "authenticated": authenticated},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.post("/chat/auth")
+    async def chat_auth_login(request: Request, payload: ChatAuthRequest) -> JSONResponse:
+        expected_key = _configured_api_key(request)
+        if not expected_key:
+            return JSONResponse({"authentication_required": False, "authenticated": True})
+        supplied_key = payload.api_key.strip()
+        if not supplied_key or not hmac.compare_digest(supplied_key, expected_key):
+            raise HTTPException(status_code=401, detail="Invalid API key.")
+        response = JSONResponse({"authentication_required": True, "authenticated": True})
+        response.set_cookie(
+            key=UI_AUTH_COOKIE_NAME,
+            value=build_ui_auth_token(expected_key),
+            max_age=UI_AUTH_MAX_AGE_SECONDS,
+            path="/",
+            secure=ui_auth_cookie_is_secure(),
+            httponly=True,
+            samesite="lax",
+        )
+        return response
+
+    @app.post("/chat/auth/logout")
+    async def chat_auth_logout() -> JSONResponse:
+        response = JSONResponse({"authenticated": False})
+        response.delete_cookie(UI_AUTH_COOKIE_NAME, path="/")
+        return response
 
     # ---- chat endpoints -------------------------------------------------
     @app.post(
@@ -1044,131 +1116,159 @@ def create_app(
             raise ResourceNotFoundError("Resource not found.")
 
         settings = get_config(fastapi_request)
-        # Keep upload work bounded so large batches do not exhaust the shared
-        # worker pool. Per-name locks preserve deterministic overwrite order
-        # when one multipart request contains duplicate filenames.
-        semaphore = asyncio.Semaphore(min(4, max(1, len(files))))
-        name_locks: dict[str, asyncio.Lock] = {}
-
-        session_obj = sessions.get(thread_id)
-        base_indexing = session_obj is not None and bool(
-            getattr(session_obj.settings, "upload_indexing_enabled", False)
-        )
-        if base_indexing and session_obj is not None and not session_obj.isolated_chroma:
-            # Uploads must never pollute the shared corpus: migrate this
-            # defaults-mode session onto its isolated store once, before any
-            # file in this batch is indexed.
-            service = _build_chat_application_service(
-                settings=settings,
-                sessions=sessions,
-                graph_factory_lock=get_chat_graph_factory_lock(fastapi_request),
-                checkpointer=getattr(app.state, "chat_checkpointer", None),
-                extraction_runtime=getattr(app.state, "extraction_runtime", None),
-            )
-            indexed_session = await service.migrate_to_isolated_store(session_obj)
-            # Re-resolve: migration swapped the session's graph/settings in the
-            # registry, so index against the updated object.
-            session_obj = sessions.get(thread_id) or indexed_session
-
-        async def process_upload(
-            upload: UploadFile,
-        ) -> tuple[UploadedFile | None, str | None]:
-            name = upload.filename or "upload"
-            lock_key = sanitize_filename(name).casefold() or name.casefold()
-            name_lock = name_locks.setdefault(lock_key, asyncio.Lock())
-            try:
-                async with semaphore, name_lock:
-                    result = await asyncio.to_thread(
-                        save_upload_stream,
-                        settings=settings,
-                        thread_id=thread_id,
-                        filename=name,
-                        stream=upload.file,
-                    )
-            except UploadError as exc:
-                return None, f"{name}: {exc}"
-            except Exception as exc:
-                logger.warning("Upload failed for %s on thread %s: %s", name, thread_id, exc)
-                return None, f"{name}: could not process the file."
-            finally:
+        max_files = int(getattr(settings, "upload_max_files", 10))
+        if len(files) > max_files:
+            for upload in files:
                 await upload.close()
-
-            indexed_error: str | None = None
-            if base_indexing and session_obj is not None:
-                try:
-                    await asyncio.to_thread(
-                        index_saved_upload,
-                        session=session_obj,
-                        relative_path=result.relative_path,
-                    )
-                except Exception as exc:
-                    # The file itself saved fine; a parsing/embedding failure
-                    # must not wipe it — report it so the client shows the file
-                    # as readable-but-not-searchable.
-                    logger.warning(
-                        "Upload indexing failed for %s on thread %s: %s",
-                        name,
-                        thread_id,
-                        exc,
-                    )
-                    indexed_error = f"{name}: saved, but could not index it for search ({exc})."
-
-            uploaded = UploadedFile(
-                filename=result.filename,
-                relative_path=result.relative_path,
-                size_bytes=result.size_bytes,
+            remaining = await asyncio.to_thread(
+                list_session_uploads_detailed,
+                settings=settings,
+                thread_id=thread_id,
             )
-            logger.info(
-                "Stored upload %r (%d bytes) for thread %s at %s",
-                result.filename,
-                result.size_bytes,
-                thread_id,
-                result.relative_path,
+            return UploadResponse(
+                thread_id=thread_id,
+                files=[
+                    UploadedFile(
+                        filename=saved.filename,
+                        relative_path=saved.relative_path,
+                        size_bytes=saved.size_bytes,
+                    )
+                    for saved in remaining
+                ],
+                errors=[
+                    f"Too many files in one upload batch ({len(files)}); "
+                    f"limit is {max_files}."
+                ],
             )
-            return uploaded, indexed_error
+        # Propagate the metered request through all upload worker threads,
+        # including optional indexing-time model calls.
+        with quotas.acquire(principal), usage_scope(quotas, principal):
+            # Keep upload work bounded so large batches do not exhaust the shared
+            # worker pool. Per-name locks preserve deterministic overwrite order
+            # when one multipart request contains duplicate filenames.
+            semaphore = asyncio.Semaphore(min(4, max(1, len(files))))
+            name_locks: dict[str, asyncio.Lock] = {}
 
-        lease = quotas.acquire(principal)
-        try:
-            results = await asyncio.gather(*(process_upload(upload) for upload in files))
-        finally:
-            lease.release()
-        errors = [error for _, error in results if error is not None]
-        # Queue successful uploads as attachment snapshots for the next turn;
-        # the turn's human message carries them into the checkpoint so history
-        # can replay the file chips after a reload.
-        uploaded_now = [uploaded for uploaded, error in results if uploaded is not None]
-        if uploaded_now:
             session_obj = sessions.get(thread_id)
-            if session_obj is not None:
-                session_obj.pending_turn_attachments.extend(
-                    {
-                        "filename": uploaded.filename,
-                        "relative_path": uploaded.relative_path,
-                        "size_bytes": uploaded.size_bytes,
-                    }
-                    for uploaded in uploaded_now
+            base_indexing = session_obj is not None and bool(
+                getattr(session_obj.settings, "upload_indexing_enabled", False)
+            )
+            if base_indexing and session_obj is not None and not session_obj.isolated_chroma:
+                # Uploads must never pollute the shared corpus: migrate this
+                # defaults-mode session onto its isolated store once, before any
+                # file in this batch is indexed.
+                service = _build_chat_application_service(
+                    settings=settings,
+                    sessions=sessions,
+                    graph_factory_lock=get_chat_graph_factory_lock(fastapi_request),
+                    checkpointer=getattr(app.state, "chat_checkpointer", None),
+                    extraction_runtime=getattr(app.state, "extraction_runtime", None),
+                    quotas=quotas,
                 )
-        # Return the session's full file list (filesystem = source of truth) so
-        # the client can re-render the whole attachment strip. This mirrors the
-        # DELETE endpoint: returning only this batch would wipe the chips from
-        # earlier uploads, so only the newest file's chip would appear.
-        remaining = await asyncio.to_thread(
-            list_session_uploads_detailed,
-            settings=settings,
-            thread_id=thread_id,
-        )
-        return UploadResponse(
-            thread_id=thread_id,
-            files=[
-                UploadedFile(
-                    filename=saved.filename,
-                    relative_path=saved.relative_path,
-                    size_bytes=saved.size_bytes,
+                indexed_session = await service.migrate_to_isolated_store(
+                    session_obj, principal
                 )
-                for saved in remaining
-            ],
-            errors=errors,
-        )
+                # Re-resolve: migration swapped the session's graph/settings in the
+                # registry, so index against the updated object.
+                session_obj = sessions.get(thread_id) or indexed_session
+
+            async def process_upload(
+                upload: UploadFile,
+            ) -> tuple[UploadedFile | None, str | None]:
+                name = upload.filename or "upload"
+                lock_key = sanitize_filename(name).casefold() or name.casefold()
+                name_lock = name_locks.setdefault(lock_key, asyncio.Lock())
+                try:
+                    async with semaphore, name_lock:
+                        result = await asyncio.to_thread(
+                            save_upload_stream,
+                            settings=settings,
+                            thread_id=thread_id,
+                            filename=name,
+                            stream=upload.file,
+                        )
+                except UploadError as exc:
+                    return None, f"{name}: {exc}"
+                except Exception as exc:
+                    logger.warning("Upload failed for %s on thread %s: %s", name, thread_id, exc)
+                    return None, f"{name}: could not process the file."
+                finally:
+                    await upload.close()
+
+                indexed_error: str | None = None
+                if base_indexing and session_obj is not None:
+                    try:
+                        await asyncio.to_thread(
+                            index_saved_upload,
+                            session=session_obj,
+                            relative_path=result.relative_path,
+                        )
+                    except Exception as exc:
+                        # The file itself saved fine; a parsing/embedding failure
+                        # must not wipe it — report it so the client shows the file
+                        # as readable-but-not-searchable.
+                        logger.warning(
+                            "Upload indexing failed for %s on thread %s: %s",
+                            name,
+                            thread_id,
+                            exc,
+                        )
+                        indexed_error = (
+                            f"{name}: saved, but could not index it for search ({exc})."
+                        )
+
+                uploaded = UploadedFile(
+                    filename=result.filename,
+                    relative_path=result.relative_path,
+                    size_bytes=result.size_bytes,
+                )
+                logger.info(
+                    "Stored upload %r (%d bytes) for thread %s at %s",
+                    result.filename,
+                    result.size_bytes,
+                    thread_id,
+                    result.relative_path,
+                )
+                return uploaded, indexed_error
+
+            results = await asyncio.gather(*(process_upload(upload) for upload in files))
+            errors = [error for _, error in results if error is not None]
+            # Queue successful uploads as attachment snapshots for the next turn;
+            # the turn's human message carries them into the checkpoint so history
+            # can replay the file chips after a reload.
+            uploaded_now = [uploaded for uploaded, error in results if uploaded is not None]
+            if uploaded_now:
+                session_obj = sessions.get(thread_id)
+                if session_obj is not None:
+                    session_obj.pending_turn_attachments.extend(
+                        {
+                            "filename": uploaded.filename,
+                            "relative_path": uploaded.relative_path,
+                            "size_bytes": uploaded.size_bytes,
+                        }
+                        for uploaded in uploaded_now
+                    )
+            # Return the session's full file list (filesystem = source of truth) so
+            # the client can re-render the whole attachment strip. This mirrors the
+            # DELETE endpoint: returning only this batch would wipe the chips from
+            # earlier uploads, so only the newest file's chip would appear.
+            remaining = await asyncio.to_thread(
+                list_session_uploads_detailed,
+                settings=settings,
+                thread_id=thread_id,
+            )
+            return UploadResponse(
+                thread_id=thread_id,
+                files=[
+                    UploadedFile(
+                        filename=saved.filename,
+                        relative_path=saved.relative_path,
+                        size_bytes=saved.size_bytes,
+                    )
+                    for saved in remaining
+                ],
+                errors=errors,
+            )
 
     @app.get(
         "/chat/{thread_id}/files/{filename}",

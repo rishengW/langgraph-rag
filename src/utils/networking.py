@@ -5,6 +5,8 @@ import os
 import ssl
 from typing import Any, cast
 
+from src.errors import ConfigurationError
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_DASHSCOPE_HTTP_BASE_URL = "https://dashscope.aliyuncs.com/api/v1"
@@ -12,10 +14,26 @@ DEFAULT_USER_AGENT = "only-subscribers/1.0"
 
 
 def configure_ssl_from_env() -> None:
-    """Apply the legacy SSL-debug environment override if requested."""
+    """Apply the local SSL-debug override, never in staging or production.
 
-    if os.getenv("DISABLE_SSL_VERIFY", "").lower() != "true":
+    This check must run before *any* environment or SSL mutation. Graph modules
+    historically call this during import; ``load_settings`` calls it again after
+    loading .env so values supplied there cannot bypass the production gate.
+    """
+
+    if os.getenv("DISABLE_SSL_VERIFY", "").strip().lower() != "true":
         return
+
+    # Import lazily: config.loader imports this networking module, so importing
+    # the environment helper at module initialization would create a cycle.
+    from src.config.environments import active_environment
+
+    environment = active_environment()
+    if environment in {"production", "staging"}:
+        raise ConfigurationError(
+            f"DISABLE_SSL_VERIFY=true is forbidden in {environment}. "
+            "Install a trusted CA certificate or remove the override."
+        )
 
     os.environ["REQUESTS_CA_BUNDLE"] = ""
     os.environ["CURL_CA_BUNDLE"] = ""

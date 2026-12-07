@@ -69,7 +69,9 @@ def test_artifacts_are_validated_capped_deduped_and_restored_from_history() -> N
     assert 'eventType === "artifact"' in script
     assert 'eventType === "done"' in script
     assert "collectArtifactsFromPayload(payload, responseArtifacts);" in script
-    assert "appendTurn(turn.role, turn.content, { artifacts: turn.artifacts });" in script
+    assert script.count("appendTurn(turn.role, turn.content, {") >= 2
+    assert "artifacts: turn.artifacts," in script
+    assert "attachments: turn.attachments," in script
 
 
 def test_route_cards_accept_canonical_markers_positions_and_optional_polyline() -> None:

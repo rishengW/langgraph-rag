@@ -40,9 +40,11 @@ from .models import (
 )
 from .recall import format_records
 from .relevance import (
+    derive_forget_terms,
     derive_query_terms,
     normalize_content,
     rank_records,
+    relevance_score,
     timestamp_epoch,
 )
 from .secrets import find_secret_in_any, find_secret_match
@@ -215,8 +217,9 @@ class MemoryStore:
         """Return every persisted record, or an empty tuple when none exist.
 
         A missing file is not an error and does not create anything. An
-        unparseable file is quarantined and treated as empty so one bad
-        document cannot take the chat agent down.
+        unreadable or unsupported-version file is quarantined and treated as
+        empty. If quarantine fails, raise rather than allowing a later write to
+        replace the original document.
         """
 
         with self._lock:
@@ -281,7 +284,12 @@ class MemoryStore:
         return records
 
     def _quarantine(self, reason: Exception) -> None:
-        """Move an unreadable document aside and continue with an empty store."""
+        """Preserve an unreadable document before starting an empty store.
+
+        If the original cannot be moved aside, fail closed. Returning an empty
+        record set in that case would let a later mutation overwrite the only
+        remaining copy.
+        """
 
         self._cache = None
         stamp = self._clock().replace(":", "")
@@ -298,12 +306,14 @@ class MemoryStore:
         except OSError as exc:
             logger.warning(
                 "memory store at %s is unreadable (%s) and could not be moved "
-                "aside (%s); continuing with an empty store",
+                "aside (%s); refusing further reads and writes to protect the original",
                 self._path,
                 reason,
                 exc,
             )
-            return
+            raise MemoryStoreError(
+                f"could not quarantine unreadable memory store at {self._path}: {exc}"
+            ) from exc
 
         logger.warning(
             "memory store was unreadable (%s); moved it to %s and continued "
@@ -639,11 +649,13 @@ class MemoryStore:
         memory_id: object = None,
         query: object = None,
         thread_id: str | None = None,
+        allow_multiple: bool = False,
     ) -> ForgetOutcome:
-        """Delete by identifier, or by keyword when no identifier is given.
+        """Delete one identified record, or deliberately selected query matches.
 
-        An identifier takes precedence and any query supplied alongside it is
-        ignored, so a model that sends both cannot delete more than one record.
+        Identifier deletion is always single-record. Keyword deletion refuses
+        ambiguous results by default; ``allow_multiple`` is an explicit opt-in
+        for a caller that has already confirmed the complete matching set.
         """
 
         identifier = _as_text(memory_id).strip()
@@ -658,7 +670,9 @@ class MemoryStore:
             return self._forget_by_id(
                 identifier, thread_id=thread_id, ignored_query=bool(text)
             )
-        return self._forget_by_query(text, thread_id=thread_id)
+        return self._forget_by_query(
+            text, thread_id=thread_id, allow_multiple=allow_multiple
+        )
 
     def _forget_by_id(
         self,
@@ -705,6 +719,7 @@ class MemoryStore:
         text: str,
         *,
         thread_id: str | None,
+        allow_multiple: bool = False,
     ) -> ForgetOutcome:
         if len(text) > MAX_QUERY_CHARS:
             return self._forget_error(
@@ -712,18 +727,42 @@ class MemoryStore:
                 f"{MAX_QUERY_CHARS}"
             )
 
-        terms = derive_query_terms(text)
+        terms = derive_forget_terms(text)
+        if not terms:
+            return self._forget_error(
+                "query must contain a distinctive word; a generic word or "
+                "stopword cannot be used to delete memories"
+            )
 
         with self._lock:
             records = list(self._read_locked(force=True))
-            ranked = rank_records(
-                in_scope_records(tuple(records), thread_id), terms
-            )
+            # Recall intentionally uses any matching term for recall quality.
+            # Destructive queries are stricter: every meaningful term must
+            # match, and multiple matches require an explicit opt-in.
+            ranked = [
+                record
+                for record in rank_records(
+                    in_scope_records(tuple(records), thread_id), terms
+                )
+                if relevance_score(record, terms) == len(terms)
+            ]
             if not ranked:
                 return ForgetOutcome(
                     ok=True,
                     message="No matching memory was found.",
                     record_count=len(records),
+                )
+            if len(ranked) > 1 and not allow_multiple:
+                return ForgetOutcome(
+                    ok=False,
+                    message=(
+                        f"Found {len(ranked)} matching memories; no records were "
+                        "deleted. Use recall_memory to review them and call "
+                        "forget_memory with a specific memory_id, or set "
+                        "allow_multiple=true after confirming the full set."
+                    ),
+                    record_count=len(records),
+                    unmatched=len(ranked),
                 )
 
             doomed = {record.id for record in ranked[:MAX_FORGET_DELETES]}

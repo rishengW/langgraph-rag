@@ -233,11 +233,19 @@ def apply_chunk_context(
             chunk_text=chunk.page_content,
         )
         try:
+            # Lazy import keeps the optional indexing path free of graph imports.
+            from src.backend.graph.timing import timed_llm_call
+
             prefix = _response_text(
-                call_with_retry(
-                    lambda: chat_model.invoke(prompt_text),
-                    max_retries=config.max_retries,
-                    log_label="chunk context prefix",
+                timed_llm_call(
+                    "chunk_context",
+                    chat_model,
+                    lambda: call_with_retry(
+                        lambda: chat_model.invoke(prompt_text),
+                        max_retries=config.max_retries,
+                        log_label="chunk context prefix",
+                    ),
+                    prompt_chars=len(prompt_text),
                 )
             )
         except Exception as exc:

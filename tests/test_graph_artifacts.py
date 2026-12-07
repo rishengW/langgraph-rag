@@ -8,6 +8,7 @@ from src.backend.graph.artifacts import (
     MAX_MARKERS,
     MAX_POLYLINE_POINTS,
     MAX_STEPS,
+    PDF_MIME_TYPE,
     TXT_MIME_TYPE,
     extract_amap_artifacts_from_messages,
     extract_artifacts_from_messages,
@@ -373,6 +374,26 @@ def test_normalize_xlsx_file_artifact_uses_canonical_mime_and_safe_url():
     assert artifact["url"] == "/chat/thread-a/files/Q3%20workbook.XLSX"
 
 
+def test_normalize_pdf_file_artifact_uses_canonical_mime_and_safe_url():
+    raw = {
+        "type": "file",
+        "version": 1,
+        "kind": "download",
+        "provider": "chat_upload",
+        "threadId": "thread-a",
+        "filename": "quarterly report.PDF",
+        "mimeType": "application/octet-stream",
+        "sizeBytes": 2048,
+        "url": "https://evil.example/steal",
+    }
+
+    artifact = normalize_file_artifact(raw)
+
+    assert artifact is not None
+    assert artifact["mimeType"] == PDF_MIME_TYPE
+    assert artifact["url"] == "/chat/thread-a/files/quarterly%20report.PDF"
+
+
 def test_invalid_file_artifacts_are_rejected_instead_of_rewritten_or_clamped():
     base = {
         "type": "file",
@@ -391,7 +412,7 @@ def test_invalid_file_artifacts_are_rejected_instead_of_rewritten_or_clamped():
         {**base, "threadId": "x" * 65},
         {**base, "filename": "../report.docx"},
         {**base, "filename": "folder\\report.docx"},
-        {**base, "filename": "report.pdf"},
+        {**base, "filename": "report.pdf.exe"},
         {**base, "filename": "report.txt.exe"},
         {**base, "sizeBytes": -1},
         {**base, "sizeBytes": True},

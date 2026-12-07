@@ -176,6 +176,13 @@
             box-shadow: 0 12px 32px rgba(0, 0, 0, 0.2);
         }
 
+        .confirm-dialog h2 {
+            margin: 0 0 12px;
+            font-size: 17px;
+            font-weight: 600;
+            color: #111827;
+        }
+
         .confirm-dialog p {
             margin: 0 0 18px;
             font-size: 14px;
@@ -890,6 +897,21 @@
                 </div>
             </div>
         </div>
+        <div id="authOverlay" class="confirm-overlay hidden">
+            <div class="confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="authTitle">
+                <h2 id="authTitle">API key required</h2>
+                <p>Enter the server API key to unlock this chat. The key is exchanged for a short-lived HttpOnly cookie and is not saved in this page.</p>
+                <form id="authForm" method="dialog" action="javascript:void(0)">
+                    <div class="form-group">
+                        <label for="apiKeyInput">API key</label>
+                        <input id="apiKeyInput" type="password" maxlength="512"
+                               autocomplete="off" required>
+                    </div>
+                    <button id="authSubmitBtn" class="btn-primary" type="submit">Unlock chat</button>
+                </form>
+                <div id="authError" class="help-text" style="color:#991b1b;" aria-live="polite"></div>
+            </div>
+        </div>
         <header>
             <div>
                 <h1>OnlySubscriber</h1>
@@ -952,6 +974,6 @@
         </section>
     </div>
 
-    <script src="/static/script.js?v=27"></script>
+    <script src="/static/script.js?v=28"></script>
 </body>
 </html>

@@ -18,6 +18,7 @@ from ..graph.executor import ANSWER_NODES, GraphExecutor
 from ..graph.metrics import MetricsCollector
 from ..graph.timing import TurnTiming, log_turn_timing
 from ..mcp import ToolPrincipal, reset_tool_principal, set_tool_principal
+from ..security import Principal, activate_usage_scope, reset_usage_scope
 from ..sessions import ChatSession
 from .errors import TurnExecutionError
 from .models import TurnRequest, TurnResult
@@ -415,9 +416,17 @@ def _tool_principal_context(session: ChatSession) -> Iterator[None]:
     token = set_tool_principal(
         ToolPrincipal(principal_id=owner.principal_id, tenant_id=owner.tenant_id)
     )
+    quota_manager = getattr(session, "quota_manager", None)
+    quota_token = (
+        activate_usage_scope(quota_manager, Principal(owner.principal_id, owner.tenant_id))
+        if quota_manager is not None
+        else None
+    )
     try:
         yield
     finally:
+        if quota_token is not None:
+            reset_usage_scope(quota_token)
         reset_tool_principal(token)
 
 

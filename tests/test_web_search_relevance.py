@@ -263,6 +263,94 @@ def test_metro_count_rejects_nearby_city_total_as_the_line_answer():
     )
 
 
+def test_cross_language_latest_model_page_matches_without_extra_entity_aliases():
+    title = "GLM 5.4 Release Date: Still Not Out, No Date as of 17 November 2026"
+    text = (
+        "GLM 5.4 is not out as of 17 November 2026 and Z.ai has named no date. "
+        "Z.ai's newest flagship is still GLM-5.3, launched on 14 August 2026. "
+        "The latest release notes list GLM-5.3-Flash."
+    )
+
+    assert is_page_text_relevant(text, "glm最新的LLM是什么？", title=title)
+    assert page_relevance_score(text, "glm最新的LLM是什么？", title=title) > 0
+    assert is_page_text_relevant(text, "GLM 智谱 最新大模型 2026", title=title)
+
+    # Recency/model aliases must not rescue a page that names a different model.
+    assert not is_page_text_relevant(text, "deepseek最新的LLM是什么？", title=title)
+
+
+def test_expanded_cross_language_aliases_cover_common_query_terms():
+    from src.backend.web_search.common import _term_matches_text
+
+    cases = [
+        ("发布", "latest release"),
+        ("价格", "pricing"),
+        ("天气", "weather forecast"),
+        ("文档", "documentation"),
+        ("教程", "tutorial guide"),
+        ("对比", "comparison versus"),
+        ("性能", "performance benchmark"),
+        ("开源", "open source"),
+        ("下载", "download"),
+        ("版本", "version"),
+        ("地址", "address location"),
+        ("官网", "official site"),
+        ("免费", "free"),
+    ]
+    for term, text in cases:
+        assert _term_matches_text(
+            term, text.casefold()
+        ), f"Alias for {term!r} should match {text!r}"
+
+
+def test_provider_metadata_rescues_lexically_rejected_page():
+    from types import SimpleNamespace
+
+    from src.backend.graph.nodes.web_answer import _rescue_by_provider_metadata
+
+    page = SimpleNamespace(url="https://example.com/glm-5-4", title="GLM 5.4", text="")
+    question = "glm最新的LLM是什么？"
+    state = {
+        "web_search_result_metadata": [
+            [
+                {
+                    "url": "https://example.com/glm-5-4",
+                    "title": "GLM 5.4 Release Date: Still Not Out",
+                    "snippet": "Z.ai's newest flagship is still GLM-5.3",
+                }
+            ]
+        ]
+    }
+
+    result = _rescue_by_provider_metadata([page], [], question, state)
+
+    assert page in result
+
+
+def test_provider_metadata_does_not_rescue_unrelated_page():
+    from types import SimpleNamespace
+
+    from src.backend.graph.nodes.web_answer import _rescue_by_provider_metadata
+
+    page = SimpleNamespace(url="https://example.com/cooking", title="Cooking", text="")
+    question = "glm最新的LLM是什么？"
+    state = {
+        "web_search_result_metadata": [
+            [
+                {
+                    "url": "https://example.com/cooking",
+                    "title": "Best cooking recipes",
+                    "snippet": "How to make pasta",
+                }
+            ]
+        ]
+    }
+
+    result = _rescue_by_provider_metadata([page], [], question, state)
+
+    assert page not in result
+
+
 def test_page_score_prioritizes_h1_and_lead_over_a_buried_match():
     query = "南京地铁线路数量 2026 几条线"
     off_topic_lead = "本页介绍旅游、美食、酒店和城市活动。" * 100

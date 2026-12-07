@@ -84,6 +84,12 @@ _GENERIC_CJK_ENTITIES = frozenset(
         "新政策",
     }
 )
+# Long CJK noun phrases from ``_extract_entities`` are lexical evidence, not
+# verbatim anchors (see ``common.reject_reason``): a rewrite that reorders or
+# re-spaces the same wording must stay acceptable. Coverage is measured over CJK
+# bigrams so "金正恩对中国国事访问的新闻" still accepts "金正恩 中国 国事访问 新闻",
+# while a rewrite that drops most of the wording still fails.
+CJK_ENTITY_MIN_BIGRAM_COVERAGE = 0.5
 _GENERIC_LATIN_TOKENS = frozenset(
     {
         "a",
@@ -198,7 +204,12 @@ def validate_query_candidate(
     source_entities = set(source.entities)
     if source_entities:
         proposed_text = normalize_constraint_text(candidate)
-        matches = {entity for entity in source_entities if entity in proposed_text}
+        matches = {
+            entity
+            for entity in source_entities
+            if entity in proposed_text
+            or _cjk_coverage_ok(entity, proposed_text)
+        }
         if not matches and not set(source.identifiers) & set(proposed.identifiers):
             return False
         if not allow_partial and len(source_entities) == 1 and not matches:
@@ -255,6 +266,28 @@ def _extract_entities(
         if raw[:1].isupper() and len(raw) >= 2:
             values.append(normalized)
     return _dedupe(values)
+
+
+def _cjk_coverage_ok(entity: str, proposed_text: str) -> bool:
+    """Return whether ``proposed_text`` covers enough of a CJK entity's wording.
+
+    Only CJK entities are softened: Latin identifiers stay exact requirements
+    because a version number or product code cannot be partially present.
+    Bigram coverage tolerates reordering, re-spacing, and dropped connective
+    particles ("对", "的") while still rejecting a rewrite that abandons most of
+    the original noun phrase.
+    """
+
+    compact_entity = entity.replace(" ", "")
+    if not _CJK_RE.search(compact_entity):
+        return False
+    if compact_entity in proposed_text.replace(" ", ""):
+        return True
+    bigrams = [compact_entity[index : index + 2] for index in range(len(compact_entity) - 1)]
+    if not bigrams:
+        return compact_entity in proposed_text
+    covered = sum(1 for bigram in bigrams if bigram in proposed_text)
+    return covered / len(bigrams) >= CJK_ENTITY_MIN_BIGRAM_COVERAGE
 
 
 def _constraints_preserved(

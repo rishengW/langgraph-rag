@@ -54,6 +54,11 @@ const messageInput = document.getElementById("messageInput");
 const sendBtn = document.getElementById("sendBtn");
 const sessionInfo = document.getElementById("sessionInfo");
 const errorBanner = document.getElementById("errorBanner");
+const authOverlay = document.getElementById("authOverlay");
+const authForm = document.getElementById("authForm");
+const apiKeyInput = document.getElementById("apiKeyInput");
+const authSubmitBtn = document.getElementById("authSubmitBtn");
+const authError = document.getElementById("authError");
 const fileInput = document.getElementById("fileInput");
 const attachBtn = document.getElementById("attachBtn");
 const attachments = document.getElementById("attachments");
@@ -617,6 +622,10 @@ function normalizeZoom(value) {
 }
 
 function normalizeNonNegativeNumber(value) {
+    // An absent value must stay absent: `Number(null)` is 0, which would turn
+    // a missing distance/duration into a real "0 m" chip when an already
+    // normalized artifact is normalized again.
+    if (value === null || value === undefined || value === "") return null;
     const number = Number(value);
     if (!Number.isFinite(number) || number < 0) return null;
     return Math.min(number, 1_000_000_000);
@@ -667,6 +676,11 @@ function normalizeMarkerArtifact(raw, fallbackUrl) {
         type: "amap",
         version: 1,
         kind: "marker",
+        // Kept so a normalized artifact stays valid input to
+        // normalizeAMapArtifact: renderArtifactStack re-normalizes whatever it
+        // is handed, and dropping the provider made that second pass discard
+        // every card collected from the live stream.
+        provider: AMAP_PROVIDER,
         coordinateSystem: AMAP_COORDINATE_SYSTEM,
         fallbackUrl,
         center,
@@ -728,6 +742,9 @@ function normalizeRouteArtifact(raw, fallbackUrl) {
         type: "amap",
         version: 1,
         kind: "route",
+        // Same reason as the marker envelope: keep the provider so the
+        // normalized shape survives renderArtifactStack's second pass.
+        provider: AMAP_PROVIDER,
         coordinateSystem: AMAP_COORDINATE_SYSTEM,
         fallbackUrl,
         origin,
@@ -1045,6 +1062,7 @@ async function hydrateAMapCard(card, mapEl, artifact) {
             zoom: artifact.kind === "marker" ? artifact.zoom : DEFAULT_MARKER_ZOOM,
             resizeEnable: true,
         });
+        mapEl._amapInstance = map;
         liveMapInstances.add(map);
 
         if (artifact.kind === "route") {
@@ -1122,8 +1140,37 @@ function renderArtifactStack(turn, artifactsInput) {
     const artifacts = normalizeArtifacts(artifactsInput);
     if (!turn || !artifacts.length) return;
 
+    // Remove any previous stack so repeated calls during streaming replace
+    // rather than duplicate the artifact cards.
+    const existing = turn.querySelector(".artifact-stack");
+    const artifactKeys = JSON.stringify(artifacts.map(artifactDedupeKey));
+    if (existing && existing.dataset.artifactKeys === artifactKeys) {
+        // The same cards are already on screen. Rebuilding them would destroy
+        // and re-create every AMap instance, so leave the stack untouched.
+        return;
+    }
+    if (existing) {
+        // Destroy map instances from the old stack before removing it, to
+        // avoid leaking AMap objects when the stack is re-rendered.
+        const oldMaps = existing.querySelectorAll(".amap-card__map");
+        for (const mapEl of oldMaps) {
+            const map = mapEl._amapInstance;
+            if (map) {
+                try {
+                    if (typeof map.destroy === "function") map.destroy();
+                } catch (_) {
+                    // Ignore teardown errors during replacement.
+                }
+                liveMapInstances.delete(map);
+                mapEl._amapInstance = null;
+            }
+        }
+        existing.remove();
+    }
+
     const stack = document.createElement("div");
     stack.className = "artifact-stack";
+    stack.dataset.artifactKeys = artifactKeys;
     const cards = [];
     for (const artifact of artifacts) {
         // File artifacts are static download cards; only AMap cards need a
@@ -1162,29 +1209,71 @@ function errorMessage(data, res) {
     return `HTTP ${res.status}`;
 }
 
+function showAuthGate(message = "") {
+    authError.textContent = message;
+    authOverlay.classList.remove("hidden");
+    apiKeyInput.focus();
+}
+
+function hideAuthGate() {
+    authOverlay.classList.add("hidden");
+    authError.textContent = "";
+}
+
+function responseError(res, data) {
+    const error = new Error(errorMessage(data, res));
+    if (res.status === 401) {
+        error.authRequired = true;
+        showAuthGate();
+    }
+    return error;
+}
+
+async function checkAuth() {
+    try {
+        const res = await fetch(`${API}/chat/auth`, {
+            credentials: "same-origin",
+            cache: "no-store",
+        });
+        const data = await res.json().catch(() => ({}));
+        if (data.authentication_required && !data.authenticated) {
+            showAuthGate();
+            return false;
+        }
+        hideAuthGate();
+    } catch (_) {
+        // The subsequent history/start request will surface network failures.
+    }
+    return true;
+}
+
 async function apiPost(path, body) {
     const res = await fetch(`${API}${path}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
+        credentials: "same-origin",
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(errorMessage(data, res));
+    if (!res.ok) throw responseError(res, data);
     return data;
 }
 
 async function apiGet(path) {
-    const res = await fetch(`${API}${path}`);
+    const res = await fetch(`${API}${path}`, { credentials: "same-origin" });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(errorMessage(data, res));
+    if (!res.ok) throw responseError(res, data);
     return data;
 }
 
 async function apiDelete(path) {
-    const res = await fetch(`${API}${path}`, { method: "DELETE" });
+    const res = await fetch(`${API}${path}`, {
+        method: "DELETE",
+        credentials: "same-origin",
+    });
     if (!res.ok) {
         const data = await res.json().catch(() => ({}));
-        throw new Error(errorMessage(data, res));
+        throw responseError(res, data);
     }
 }
 
@@ -1270,6 +1359,10 @@ async function restoreSession() {
         }
         showChat();
     } catch (err) {
+        if (err && err.authRequired) {
+            showAuthGate();
+            return;
+        }
         // Session no longer exists on the server; fall back to the start screen.
         localStorage.removeItem(STORAGE_KEY);
     }
@@ -1469,6 +1562,18 @@ async function streamMessage(message, thinking, signal) {
             renderStreamedAnswer();
         } else if (eventType === "artifact") {
             collectArtifactsFromPayload(payload, responseArtifacts);
+            // Render immediately so map/file cards appear during streaming,
+            // not only after the user switches back to this conversation.
+            // If no text bubble exists yet, create a placeholder turn so the
+            // artifact has a container to render into.
+            if (!bubble) {
+                ensureBubble();
+            }
+            const turn = bubble.closest(".turn");
+            if (turn) {
+                renderArtifactStack(turn, Array.from(responseArtifacts.values()));
+                transcript.scrollTop = transcript.scrollHeight;
+            }
         } else if (eventType === "error") {
             streamError = payload.message || "stream error";
         } else if (eventType === "done") {
@@ -1486,10 +1591,11 @@ async function streamMessage(message, thinking, signal) {
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ message }),
             signal,
+            credentials: "same-origin",
         });
         if (!res.ok || !res.body) {
             const data = await res.json().catch(() => ({}));
-            throw new Error(data.detail || data.error || `HTTP ${res.status}`);
+            throw responseError(res, data);
         }
 
         const reader = res.body.getReader();
@@ -1728,11 +1834,11 @@ async function deleteAttachment(file, closeBtn) {
     try {
         const res = await fetch(
             `${API}/chat/${threadId}/files/${encodeURIComponent(file.filename)}`,
-            { method: "DELETE" },
+            { method: "DELETE", credentials: "same-origin" },
         );
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
-            throw new Error(data.detail || data.error || `HTTP ${res.status}`);
+            throw responseError(res, data);
         }
         // Re-render from the server's remaining-file list (source of truth).
         renderAttachmentChips(data.files, data.errors);
@@ -1795,10 +1901,11 @@ async function uploadFiles(fileList) {
         const res = await fetch(`${API}/chat/${threadId}/upload`, {
             method: "POST",
             body: form,
+            credentials: "same-origin",
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
-            throw new Error(data.detail || data.error || `HTTP ${res.status}`);
+            throw responseError(res, data);
         }
         renderAttachmentChips(data.files, data.errors);
         clearError();
@@ -2057,8 +2164,39 @@ async function restoreSpecificSession(targetThreadId) {
     }
 }
 
+authForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const apiKey = apiKeyInput.value;
+    if (!apiKey) return;
+    authSubmitBtn.disabled = true;
+    authError.textContent = "";
+    try {
+        const res = await fetch(`${API}/chat/auth`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ api_key: apiKey }),
+            credentials: "same-origin",
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+            authError.textContent = data.detail || `HTTP ${res.status}`;
+            return;
+        }
+        apiKeyInput.value = "";
+        hideAuthGate();
+        await restoreSession();
+        refreshSessionList();
+    } catch (err) {
+        authError.textContent = "Could not reach the server.";
+    } finally {
+        authSubmitBtn.disabled = false;
+    }
+});
+
 window.addEventListener("pagehide", destroyMapInstances);
 document.addEventListener("DOMContentLoaded", async () => {
+    const unlocked = await checkAuth();
+    if (!unlocked) return;
     await restoreSession();
     refreshSessionList();
 });

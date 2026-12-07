@@ -28,7 +28,7 @@ memory saver for restart-safe multi-turn state.
 | Path | Purpose |
 |---|---|
 | `src/config/` | Pure `Settings` dataclass and `.env`/YAML loading. |
-| `src/backend/graph/` | Shared LangGraph builder, state, edges, typed events, executor, and metrics. |
+| `src/backend/graph/` | Shared LangGraph builder, state, edges, typed events, executor, metrics, and request timing. |
 | `src/backend/graph/nodes/` | Shared node factories for agent, retrieval grading, rewrite, generate, and chat condense. |
 | `src/backend/rag/` | Chroma retriever lifecycle, document loading, and embedding providers. |
 | `src/backend/web_search/` | Key-backed APIs plus Bing/Baidu HTML discovery behind a common protocol; DuckDuckGo is manual-only. |
@@ -36,6 +36,35 @@ memory saver for restart-safe multi-turn state.
 | `src/frontend/api/` | FastAPI dependency setup, shared models, typed error handlers, and SSE formatting. |
 | `src/frontend/chat/` | Chat CLI, API factory, session integration, static UI, and compatibility wrappers. |
 | `src/backend/sessions/` | Chat session model, registry, Chroma isolation, SQLite metadata storage, and checkpoint persistence. |
+| `src/backend/tools/` | Optional agent tools and session-confined document editors. `pdf_create.py` creates downloadable PDFs from bounded structured content; graph file artifacts connect tool results to the chat download UI. |
+
+## Lightweight Web Filtering And Scoring
+
+The lightweight `web_answer` path does not use Chroma or the full RAG grader.
+After URL fetching it applies this pipeline:
+
+```text
+readability and structure filters
+→ deterministic relevance filters
+→ BM25 + cross-encoder edge admission review (bounded to four candidates)
+→ provider-metadata / optional semantic rescue
+→ publication-date ranking and near-duplicate removal
+→ cross-encoder ordering
+→ grounded answer prompt
+```
+
+The edge review is reserved for pages that share a named entity with the query
+and satisfy all hard evidence requirements but were rejected for insufficient
+lexical coverage. It combines BM25 with the raw TextReRank relevance score using
+`WEB_SEARCH_BM25_CROSS_ENCODER_WEIGHT` (default `0.75`) and requires the fused
+score to reach `WEB_SEARCH_CROSS_ENCODER_MIN_SCORE` (default `0.5`). Provider
+failures keep the rejection. The fused score is used only for edge admission;
+final page ordering remains cross-encoder based and never drops evidence.
+
+Each reviewed candidate can emit an `Edge relevance score` entry containing
+`thread_id`, `request_id`, BM25 raw and normalized scores, raw cross-encoder
+score, semantic weight, fused score, threshold, and admission result. The query
+text is not logged.
 
 ## Request Flow
 
@@ -127,12 +156,21 @@ managed by Chroma.
 | Chat | `DELETE /chat/{thread_id}` | Delete a session. |
 | Chat | `GET /metrics` | Admin-authenticated in-process graph metrics snapshot. |
 
+## Operational Logging
+
+`logs/application.log` records ordinary `src.backend.*` operational events
+alongside console output. `logs/request_timing.log` remains a separate,
+dedicated timing file. The application log is credential-redacted, bounded by
+`APP_LOG_MAX_BYTES` and rotated with `APP_LOG_BACKUP_COUNT`; set
+`APP_LOG_ENABLED=false` to disable it. Each service start writes an
+`APPLICATION_RUN_START` separator with a timestamp so runs can be distinguished
+within the same file.
+
 ## Known Readiness Gaps
 
 The following remain open:
 
 - Automated multi-version SQLite migrations beyond schema version 1.
-- Structured JSON logging and request/session correlation IDs.
 - API versioning under `/api/v1/`.
 - Deployment-specific infrastructure.
 

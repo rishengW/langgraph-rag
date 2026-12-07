@@ -1,9 +1,10 @@
 """Per-turn request timing log: total latency, TTFT, and per-node durations.
 
-Every completed chat turn appends one bounded, content-free line to a dedicated
-text log (``logs/request_timing.log`` by default). The line carries identifiers,
-durations, token counts, and the answer-node name so latency can be audited
-without reading prompts, answers, or source content.
+Every completed chat turn appends one operational line to a dedicated,
+size-rotated text log (``logs/request_timing.log`` by default). The line carries
+identifiers, durations, token counts, and the answer-node name. Normal records
+contain counts rather than prompt/answer bodies; failures include bounded
+exception text after credential redaction.
 
 The same line is also emitted through the standard ``logging`` pipeline, so it
 shows up in the server console/uvicorn log as well as in the file.
@@ -15,11 +16,15 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
+
+from src.backend.security import charge_usage, estimate_tokens_from_chars
+from src.utils.redaction import redact_sensitive_text
 
 from .events import (
     ErrorEvent,
@@ -33,6 +38,12 @@ logger = logging.getLogger(__name__)
 DEFAULT_LOG_PATH = Path("logs") / "request_timing.log"
 LOG_PATH_ENV = "REQUEST_TIMING_LOG_PATH"
 LOG_ENABLED_ENV = "REQUEST_TIMING_LOG_ENABLED"
+LOG_MAX_BYTES_ENV = "REQUEST_TIMING_LOG_MAX_BYTES"
+LOG_BACKUP_COUNT_ENV = "REQUEST_TIMING_LOG_BACKUP_COUNT"
+DEFAULT_LOG_MAX_BYTES = 10 * 1024 * 1024
+DEFAULT_LOG_BACKUP_COUNT = 5
+MAX_LOG_BYTES = 1024 * 1024 * 1024
+MAX_LOG_BACKUP_COUNT = 100
 MAX_ERROR_CHARS = 200
 
 #: Nodes whose completion means the user-visible answer is ready. Kept here so
@@ -135,7 +146,7 @@ class TurnTiming:
         return sum(self.node_durations_ms.values())
 
     def format_line(self) -> str:
-        """Render one greppable, content-free ``turn_timing`` log line."""
+        """Render one greppable operational ``turn_timing`` log line."""
 
         ttft = self.ttft_ms
         ready = self.answer_ready_ms
@@ -162,7 +173,7 @@ class TurnTiming:
             )
             parts.append(f"nodes={nodes}")
         if self.error_message:
-            parts.append(f"error={self.error_message}")
+            parts.append(f"error={_bounded(self.error_message, MAX_ERROR_CHARS)}")
         return " ".join(parts)
 
 
@@ -223,9 +234,13 @@ def timed_llm_call(
 
     started_at = time.perf_counter()
     model = active_model_name(settings)
+    # Preflight reserves no usage: a successful call settles provider usage where
+    # available, avoiding double count. A failed call still consumed its prompt.
+    charge_usage(tokens=estimate_tokens_from_chars(prompt_chars), commit=False)
     try:
         result = call()
     except BaseException as exc:
+        charge_usage(tokens=estimate_tokens_from_chars(prompt_chars), settle=True)
         log_llm_call(
             node=node,
             model=model,
@@ -236,6 +251,8 @@ def timed_llm_call(
         )
         raise
     answer = getattr(result, "content", result)
+    answer_chars = len(answer) if isinstance(answer, str) else len(str(answer or ""))
+    charge_usage(tokens=llm_usage_tokens(result, prompt_chars, answer_chars), settle=True)
     log_llm_call(
         node=node,
         model=model,
@@ -244,6 +261,32 @@ def timed_llm_call(
         answer_chars=len(answer) if isinstance(answer, str) else len(str(answer or "")),
     )
     return result
+
+
+def llm_usage_tokens(result: Any, prompt_chars: int, answer_chars: int) -> int:
+    """Return provider-reported input+output tokens, or a bounded estimate."""
+
+    usage = getattr(result, "usage_metadata", None)
+    if not isinstance(usage, Mapping):
+        metadata = getattr(result, "response_metadata", None)
+        usage = metadata.get("token_usage") if isinstance(metadata, Mapping) else None
+    if isinstance(usage, Mapping):
+        input_tokens = _usage_int(usage, "input_tokens", "prompt_tokens")
+        output_tokens = _usage_int(usage, "output_tokens", "completion_tokens")
+        total_tokens = _usage_int(usage, "total_tokens")
+        if total_tokens is not None:
+            return total_tokens
+        if input_tokens is not None or output_tokens is not None:
+            return (input_tokens or 0) + (output_tokens or 0)
+    return estimate_tokens_from_chars(prompt_chars + answer_chars)
+
+
+def _usage_int(usage: Mapping[str, Any], *names: str) -> int | None:
+    for name in names:
+        value = usage.get(name)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            return value
+    return None
 
 
 def active_model_name(settings: Any) -> str:
@@ -284,12 +327,59 @@ def _emit(line: str) -> None:
         return
     try:
         path = _log_path()
+        max_bytes = _log_positive_int(
+            LOG_MAX_BYTES_ENV, DEFAULT_LOG_MAX_BYTES, MAX_LOG_BYTES
+        )
+        backup_count = _log_positive_int(
+            LOG_BACKUP_COUNT_ENV, DEFAULT_LOG_BACKUP_COUNT, MAX_LOG_BACKUP_COUNT
+        )
         path.parent.mkdir(parents=True, exist_ok=True)
         timestamp = datetime.now().astimezone().isoformat(timespec="milliseconds")
-        with _write_lock, path.open("a", encoding="utf-8") as handle:
-            handle.write(f"{timestamp} {line}\n")
+        with _write_lock:
+            # delay=True avoids creating a file until a record exists. Opening
+            # per record keeps no persistent descriptor on Windows, so rotation
+            # and external log cleanup cannot be blocked by this process.
+            handler = RotatingFileHandler(
+                path,
+                mode="a",
+                maxBytes=max_bytes,
+                backupCount=backup_count,
+                encoding="utf-8",
+                delay=True,
+            )
+            try:
+                handler.emit(
+                    logging.LogRecord(
+                        name=__name__,
+                        level=logging.INFO,
+                        pathname=__file__,
+                        lineno=0,
+                        msg=f"{timestamp} {line}",
+                        args=(),
+                        exc_info=None,
+                    )
+                )
+            finally:
+                handler.close()
+    except ValueError as exc:
+        # A malformed bound must never disable the size guard by falling back
+        # to plain append. Console logging above remains available.
+        logger.warning("Request timing file logging is disabled: %s", exc)
     except Exception:  # noqa: BLE001 - a log-write failure must not surface
         logger.debug("Could not write request timing log", exc_info=True)
+
+
+def _log_positive_int(name: str, default: int, maximum: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        raise ValueError(f"{name} must be an integer") from None
+    if not 1 <= value <= maximum:
+        raise ValueError(f"{name} must be between 1 and {maximum}")
+    return value
 
 
 def _file_logging_enabled() -> bool:
@@ -305,14 +395,18 @@ def _log_path() -> Path:
 
 
 def _bounded(text: Any, limit: int) -> str:
-    value = " ".join(str(text or "").split())
+    # Redact before truncation so a secret cannot be exposed by cutting a match
+    # in half. Every error path passes here, including direct error_message writes.
+    value = " ".join(redact_sensitive_text(text).split())
     return value[:limit] if value else ""
 
 
 __all__ = [
     "DEFAULT_ANSWER_NODES",
     "DEFAULT_LOG_PATH",
+    "LOG_BACKUP_COUNT_ENV",
     "LOG_ENABLED_ENV",
+    "LOG_MAX_BYTES_ENV",
     "LOG_PATH_ENV",
     "TurnTiming",
     "active_model_name",

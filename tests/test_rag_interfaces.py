@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import sys
-import threading
 import time
 from datetime import date, timedelta
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import pytest
+import requests
 from langchain_core.documents import Document
 
 from src.backend.rag import chroma_retriever as chroma_module
@@ -16,6 +16,7 @@ from src.backend.rag.document_loader import (
     SourceDocumentCache,
     load_and_split_documents,
     load_source_documents,
+    source_load_error_category,
 )
 from src.backend.rag.document_quality import DocumentQualityConfig, filter_quality_documents
 from src.backend.rag.embeddings import EmbeddingModel, is_dashscope_embedding_model
@@ -266,7 +267,7 @@ def test_document_quality_filter_extracts_publication_date_from_html():
     assert document.metadata["publication_date"] == "2026-02-03"
 
 
-def test_load_source_documents_raises_when_all_sources_fail():
+def test_load_source_documents_raises_when_all_sources_fail(caplog):
     class FailingLoader:
         def load(self) -> list[Document]:
             raise RuntimeError("offline")
@@ -280,6 +281,268 @@ def test_load_source_documents_raises_when_all_sources_fail():
             page_load_timeout=15,
             loader_factory=lambda _url, _timeout: FailingLoader(),
         )
+
+    assert "category=load_error" in caplog.text
+    assert "error_type=RuntimeError" in caplog.text
+    assert "unreachable" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (
+            requests.exceptions.HTTPError(
+                response=SimpleNamespace(status_code=403),
+            ),
+            "http_403",
+        ),
+        (requests.exceptions.ConnectTimeout("slow connect"), "connect_timeout"),
+        (requests.exceptions.ReadTimeout("slow body"), "read_timeout"),
+        (requests.exceptions.SSLError("bad certificate"), "tls_error"),
+        (requests.exceptions.ProxyError("proxy unavailable"), "proxy_error"),
+        (
+            requests.exceptions.ConnectionError(
+                "('Connection aborted.', ConnectionResetError(10054, 'reset'))"
+            ),
+            "connection_reset",
+        ),
+        (RuntimeError("Page.goto: Timeout 8000ms exceeded."), "browser_timeout"),
+        (RuntimeError("Page.goto: net::ERR_CONNECTION_RESET"), "browser_connection_reset"),
+        (RuntimeError("Page.goto: net::ERR_NAME_NOT_RESOLVED"), "browser_dns_error"),
+        (RuntimeError("other"), "load_error"),
+    ],
+)
+def test_source_load_errors_have_operational_categories(error, expected):
+    assert source_load_error_category(error) == expected
+
+
+def test_http_retry_is_bounded_to_one_transient_retry():
+    calls = 0
+
+    class FlakyLoader:
+        def load(self):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise requests.exceptions.ReadTimeout("temporary")
+            return [Document(page_content="loaded", metadata={"source": "https://example.test"})]
+
+    documents = load_source_documents(
+        ["https://example.test"],
+        page_load_timeout=5,
+        loader_factory=lambda _url, _timeout: FlakyLoader(),
+        max_retries=1,
+    )
+
+    assert len(documents) == 1
+    assert calls == 2
+
+
+def test_non_transient_load_failure_does_not_retry():
+    calls = 0
+
+    class FailingLoader:
+        def load(self):
+            nonlocal calls
+            calls += 1
+            raise RuntimeError("parse failed")
+
+    with pytest.raises(RuntimeError, match="No source documents"):
+        load_source_documents(
+            ["https://example.test"],
+            page_load_timeout=5,
+            loader_factory=lambda _url, _timeout: FailingLoader(),
+            max_retries=1,
+        )
+    assert calls == 1
+
+
+def test_expired_web_turn_deadline_prevents_new_page_io(caplog):
+    calls = 0
+
+    class Loader:
+        def load(self):
+            nonlocal calls
+            calls += 1
+            return []
+
+    with pytest.raises(RuntimeError, match="No source documents"):
+        load_source_documents(
+            ["https://example.test"],
+            page_load_timeout=15,
+            deadline_at=time.time() - 1,
+            loader_factory=lambda _url, _timeout: Loader(),
+        )
+
+    assert calls == 0
+    assert "category=turn_deadline_exceeded" in caplog.text
+
+
+def test_early_successful_pages_do_not_wait_for_slow_urls():
+    class TimedLoader:
+        def __init__(self, url):
+            self.url = url
+
+        def load(self):
+            if "slow" in self.url:
+                time.sleep(0.8)
+            return [
+                Document(
+                    page_content=f"content for {self.url}",
+                    metadata={"source": self.url},
+                )
+            ]
+
+    started = time.monotonic()
+    documents = load_source_documents(
+        [
+            "https://example.test/fast-a",
+            "https://example.test/fast-b",
+            "https://example.test/slow",
+        ],
+        page_load_timeout=5,
+        max_concurrent_loads=3,
+        loader_factory=lambda url, _timeout: TimedLoader(url),
+        min_successful_urls=2,
+    )
+    elapsed = time.monotonic() - started
+
+    assert len(documents) == 2
+    assert elapsed < 0.8
+
+
+def test_recent_failures_skip_new_io_until_cooldown_expires():
+    from src.backend.rag.document_loader import SourceDocumentCache
+
+    clock_values = [0.0]
+    cache = SourceDocumentCache(clock=lambda: clock_values[0])
+    calls = 0
+
+    class FailingLoader:
+        def load(self):
+            nonlocal calls
+            calls += 1
+            raise requests.exceptions.ReadTimeout("slow host")
+
+    def run():
+        return load_source_documents(
+            ["https://example.test/slow"],
+            page_load_timeout=5,
+            document_cache=cache,
+            failure_cache_ttl_seconds=60,
+            loader_factory=lambda _url, _timeout: FailingLoader(),
+        )
+
+    with pytest.raises(RuntimeError, match="No source documents"):
+        run()
+    assert calls == 1
+
+    with pytest.raises(RuntimeError, match="No source documents"):
+        run()
+    assert calls == 1
+    assert cache.failure_category("https://example.test/slow", ttl_seconds=60) == "read_timeout"
+
+    clock_values[0] = 61.0
+    with pytest.raises(RuntimeError, match="No source documents"):
+        run()
+    assert calls == 2
+
+
+def test_proxy_fallback_only_retries_network_failures_and_merges_successes():
+    calls = []
+
+    class Loader:
+        def __init__(self, url, proxy_url):
+            self.url = url
+            self.proxy_url = proxy_url
+
+        def load(self):
+            calls.append((self.url, self.proxy_url))
+            if "timeout" in self.url and not self.proxy_url:
+                raise requests.exceptions.ReadTimeout("direct timed out")
+            return [Document(page_content=self.url, metadata={"source": self.url})]
+
+    with patch(
+        "src.backend.rag.document_loader._new_document_loader",
+        side_effect=lambda _factory, url, _timeout, proxy_url: Loader(url, proxy_url),
+    ):
+        documents = load_source_documents(
+            ["https://example.test/direct", "https://example.test/timeout"],
+            page_load_timeout=5,
+            proxy_url="http://127.0.0.1:7897",
+            proxy_fallback_only=True,
+        )
+
+    assert {doc.page_content for doc in documents} == {
+        "https://example.test/direct",
+        "https://example.test/timeout",
+    }
+    assert calls == [
+        ("https://example.test/direct", ""),
+        ("https://example.test/timeout", ""),
+        ("https://example.test/timeout", "http://127.0.0.1:7897"),
+    ]
+
+
+def test_proxy_fallback_does_not_retry_permanent_or_content_errors():
+    calls = []
+
+    class Loader:
+        def __init__(self, url, proxy_url):
+            self.url = url
+            self.proxy_url = proxy_url
+
+        def load(self):
+            calls.append((self.url, self.proxy_url))
+            raise requests.exceptions.HTTPError(
+                response=SimpleNamespace(status_code=403)
+            )
+
+    with patch(
+        "src.backend.rag.document_loader._new_document_loader",
+        side_effect=lambda _factory, url, _timeout, proxy_url: Loader(url, proxy_url),
+    ):
+        with pytest.raises(RuntimeError, match="No source documents"):
+            load_source_documents(
+                ["https://example.test/forbidden"],
+                page_load_timeout=5,
+                proxy_url="http://127.0.0.1:7897",
+                proxy_fallback_only=True,
+            )
+
+    assert calls == [("https://example.test/forbidden", "")]
+
+
+def test_proxy_fallback_only_uses_cooldown_for_actual_proxy_failures():
+    cache = SourceDocumentCache(clock=lambda: 0.0)
+    calls = []
+
+    class Loader:
+        def __init__(self, url, proxy_url):
+            self.url = url
+            self.proxy_url = proxy_url
+
+        def load(self):
+            calls.append((self.url, self.proxy_url))
+            raise requests.exceptions.ReadTimeout("both paths timed out")
+
+    with patch(
+        "src.backend.rag.document_loader._new_document_loader",
+        side_effect=lambda _factory, url, _timeout, proxy_url: Loader(url, proxy_url),
+    ):
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="No source documents"):
+                load_source_documents(
+                    ["https://example.test/slow"],
+                    page_load_timeout=5,
+                    document_cache=cache,
+                    failure_cache_ttl_seconds=60,
+                    proxy_url="http://127.0.0.1:7897",
+                    proxy_fallback_only=True,
+                )
+
+    assert len(calls) == 2
+    assert cache.proxy_failure("https://example.test/slow", ttl_seconds=60) == "read_timeout"
 
 
 def test_load_source_documents_preserves_url_order_after_concurrent_loads():
@@ -665,6 +928,7 @@ def test_chroma_retriever_rebuilds_incompatible_persisted_store(
             "chunk_context_config": None,
             "chat_model": None,
             "chunk_context_cache": None,
+            "proxy_url": "",
         }
     ]
     assert not (chroma_dir / "chroma.sqlite3").exists()

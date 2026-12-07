@@ -39,6 +39,8 @@ class ChatSession:
     # turn, whose human message then carries them into the checkpoint.
     pending_turn_attachments: list[dict[str, Any]] = field(default_factory=list)
     extraction_watermark: int = 0
+    # Set by ChatApplicationService while this session executes a metered turn.
+    quota_manager: Any = field(default=None, repr=False, compare=False)
     # Serializes graph execution and rollback for this checkpoint thread.
     turn_lock: threading.Lock = field(
         default_factory=threading.Lock,

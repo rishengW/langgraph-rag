@@ -11,6 +11,7 @@ from dotenv import load_dotenv
 from ..utils.networking import (
     DEFAULT_DASHSCOPE_HTTP_BASE_URL,
     configure_dashscope_base_url,
+    configure_ssl_from_env,
     ensure_user_agent,
     parse_dashscope_base_url,
 )
@@ -82,6 +83,12 @@ SETTING_ENV_NAMES = {
     "web_search_provider_timeout_seconds": "WEB_SEARCH_PROVIDER_TIMEOUT_SECONDS",
     "web_search_api_timeout_seconds": "WEB_SEARCH_API_TIMEOUT_SECONDS",
     "web_search_deadline_seconds": "WEB_SEARCH_DEADLINE_SECONDS",
+    "web_search_proxy_url": "WEB_SEARCH_PROXY_URL",
+    "web_search_proxy_fallback_only": "WEB_SEARCH_PROXY_FALLBACK_ONLY",
+    "web_search_reader_url": "WEB_SEARCH_READER_URL",
+    "web_search_reader_api_key": "WEB_SEARCH_READER_API_KEY",
+    "web_search_total_deadline_seconds": "WEB_SEARCH_TOTAL_DEADLINE_SECONDS",
+    "web_search_http_max_retries": "WEB_SEARCH_HTTP_MAX_RETRIES",
     "web_search_top_k": "WEB_SEARCH_TOP_K",
     "web_search_min_url_score": "WEB_SEARCH_MIN_URL_SCORE",
     "web_search_region": "WEB_SEARCH_REGION",
@@ -92,6 +99,7 @@ SETTING_ENV_NAMES = {
     "web_search_min_page_chars": "WEB_SEARCH_MIN_PAGE_CHARS",
     "web_search_min_page_tokens": "WEB_SEARCH_MIN_PAGE_TOKENS",
     "web_search_js_fallback_enabled": "WEB_SEARCH_JS_FALLBACK_ENABLED",
+    "web_search_js_retry_on_load_failure": "WEB_SEARCH_JS_RETRY_ON_LOAD_FAILURE",
     "web_search_js_fallback_domains": "WEB_SEARCH_JS_FALLBACK_DOMAINS",
     "web_search_js_force_domains": "WEB_SEARCH_JS_FORCE_DOMAINS",
     "web_search_js_retry_budget": "WEB_SEARCH_JS_RETRY_BUDGET",
@@ -101,6 +109,8 @@ SETTING_ENV_NAMES = {
     "web_search_semantic_filter_enabled": "WEB_SEARCH_SEMANTIC_FILTER_ENABLED",
     "web_search_semantic_model": "WEB_SEARCH_SEMANTIC_MODEL",
     "web_search_semantic_min_similarity": "WEB_SEARCH_SEMANTIC_MIN_SIMILARITY",
+    "web_search_cross_encoder_min_score": "WEB_SEARCH_CROSS_ENCODER_MIN_SCORE",
+    "web_search_bm25_cross_encoder_weight": "WEB_SEARCH_BM25_CROSS_ENCODER_WEIGHT",
     "web_search_domain_reputation_enabled": "WEB_SEARCH_DOMAIN_REPUTATION_ENABLED",
     "web_search_domain_reputation_min_samples": "WEB_SEARCH_DOMAIN_REPUTATION_MIN_SAMPLES",
     "serper_api_key": "SERPER_API_KEY",
@@ -128,9 +138,12 @@ SETTING_ENV_NAMES = {
     "file_read_enabled": "FILE_READ_ENABLED",
     "file_read_root": "FILE_READ_ROOT",
     "file_read_max_bytes": "FILE_READ_MAX_BYTES",
+    "upload_max_request_bytes": "UPLOAD_MAX_REQUEST_BYTES",
+    "upload_max_files": "UPLOAD_MAX_FILES",
     "c_edit_enabled": "C_EDIT_ENABLED",
     "word_edit_enabled": "WORD_EDIT_ENABLED",
     "pdf_edit_enabled": "PDF_EDIT_ENABLED",
+    "pdf_font_path": "PDF_FONT_PATH",
     "powerpoint_edit_enabled": "POWERPOINT_EDIT_ENABLED",
     "excel_create_enabled": "EXCEL_CREATE_ENABLED",
     "excel_node_executable": "EXCEL_NODE_EXECUTABLE",
@@ -187,6 +200,8 @@ SETTING_ENV_NAMES = {
     "wikipedia_max_summary_chars": "WIKIPEDIA_MAX_SUMMARY_CHARS",
     "wikipedia_user_agent": "WIKIPEDIA_USER_AGENT",
     "page_load_timeout": "PAGE_LOAD_TIMEOUT",
+    "page_load_failure_cache_ttl_seconds": "PAGE_LOAD_FAILURE_CACHE_TTL_SECONDS",
+    "web_search_min_successful_pages": "WEB_SEARCH_MIN_SUCCESSFUL_PAGES",
     "page_load_max_concurrency": "PAGE_LOAD_MAX_CONCURRENCY",
     "page_load_cache_ttl_seconds": "PAGE_LOAD_CACHE_TTL_SECONDS",
     "document_quality_filter_enabled": "DOCUMENT_QUALITY_FILTER_ENABLED",
@@ -454,6 +469,8 @@ def _coerce_setting(name: str, value: Any, default: Any = None) -> Any:
         "web_search_provider_timeout_seconds",
         "web_search_api_timeout_seconds",
         "web_search_deadline_seconds",
+        "web_search_total_deadline_seconds",
+        "web_search_http_max_retries",
         "amap_api_timeout_seconds",
         "web_search_top_k",
         "web_search_min_url_score",
@@ -466,6 +483,8 @@ def _coerce_setting(name: str, value: Any, default: Any = None) -> Any:
         "page_load_timeout",
         "page_load_max_concurrency",
         "page_load_cache_ttl_seconds",
+        "page_load_failure_cache_ttl_seconds",
+        "web_search_min_successful_pages",
         "document_quality_min_text_length",
         "document_quality_min_unique_terms",
         "document_quality_query_min_overlap",
@@ -474,6 +493,8 @@ def _coerce_setting(name: str, value: Any, default: Any = None) -> Any:
         "dashscope_request_timeout",
         "dashscope_max_retries",
         "file_read_max_bytes",
+        "upload_max_request_bytes",
+        "upload_max_files",
         "upload_indexing_max_chunks",
         "rerank_max_chunks",
     ):
@@ -488,6 +509,7 @@ def _coerce_setting(name: str, value: Any, default: Any = None) -> Any:
             "web_search_min_page_chars",
             "web_search_min_page_tokens",
             "web_search_js_retry_budget",
+            "web_search_http_max_retries",
             "web_search_min_content_words",
             "web_search_domain_reputation_min_samples",
             "document_quality_min_text_length",
@@ -512,9 +534,12 @@ def _coerce_setting(name: str, value: Any, default: Any = None) -> Any:
             "web_search_provider_timeout_seconds",
             "web_search_api_timeout_seconds",
             "web_search_deadline_seconds",
+            "web_search_total_deadline_seconds",
             "amap_api_timeout_seconds",
             "dashscope_max_retries",
             "file_read_max_bytes",
+            "upload_max_request_bytes",
+            "upload_max_files",
             "chunk_context_document_excerpt_chars",
             "chunk_context_max_concurrency",
             "hybrid_retrieval_fetch_multiplier",
@@ -522,13 +547,19 @@ def _coerce_setting(name: str, value: Any, default: Any = None) -> Any:
             "hierarchical_parent_chunk_size",
         ):
             return max(1, parsed)
-        if name == "page_load_cache_ttl_seconds":
+        if name in (
+            "page_load_cache_ttl_seconds",
+            "page_load_failure_cache_ttl_seconds",
+            "web_search_min_successful_pages",
+        ):
             return max(0, parsed)
         return parsed
     if name in (
         "document_quality_min_similarity",
         "web_search_max_link_density",
         "web_search_semantic_min_similarity",
+        "web_search_cross_encoder_min_score",
+        "web_search_bm25_cross_encoder_weight",
         "planning_critic_threshold",
         "hierarchical_auto_merge_threshold",
     ):
@@ -541,6 +572,8 @@ def _coerce_setting(name: str, value: Any, default: Any = None) -> Any:
         "web_search_verify_ssl",
         "web_search_lightweight",
         "web_search_js_fallback_enabled",
+        "web_search_proxy_fallback_only",
+        "web_search_js_retry_on_load_failure",
         "web_search_structure_filter_enabled",
         "web_search_semantic_filter_enabled",
         "web_search_domain_reputation_enabled",
@@ -727,6 +760,10 @@ def load_settings(
     """Load settings with CLI > env > YAML > built-in default precedence."""
 
     load_dotenv(env_file)
+    # Re-check after dotenv is loaded: graph module imports may have run before
+    # .env existed in os.environ. The guard itself performs no SSL mutation in
+    # protected environments and fails before loading provider configuration.
+    configure_ssl_from_env()
 
     dashscope_api_key = os.getenv("DASHSCOPE_API_KEY", "").strip()
     if not dashscope_api_key:

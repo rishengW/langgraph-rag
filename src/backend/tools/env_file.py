@@ -11,6 +11,9 @@ from ._files import FileAccessError, resolve_safe_path
 if TYPE_CHECKING:
     from src.config import Settings
 
+# Compound suffixes are matched against the full filename by resolve_safe_path.
+# Exact ".env" and ".env.local" names remain blocked by the shared protected-
+# name policy even though they are listed as supported env-style formats.
 _SUFFIXES = (".env", ".env.local", ".env.example")
 # Cap returned characters so a large file does not blow up the LLM context.
 _MAX_CHARS = 20_000
@@ -60,9 +63,9 @@ def build_env_file_tool(
             "Read the raw contents of a .env-style file (.env, "
             ".env.local, .env.example) from the local document directory "
             "(including files uploaded to the current chat session). "
-            "Returns the raw text (possibly truncated). Warning: the file "
-            "may contain secrets such as API keys; do not echo values the "
-            "user has not asked about."
+            "Returns the raw text (possibly truncated). Exact .env and .env.local "
+            "names remain protected. Warning: env-style files may contain secrets "
+            "such as API keys; do not echo values the user has not asked about."
         ),
         args_schema=EnvFileInput,
     )

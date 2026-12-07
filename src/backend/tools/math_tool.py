@@ -40,7 +40,9 @@ class MathInput(BaseModel):
         description=(
             "Math expression in Python/SymPy syntax, e.g. 'x**2 + 3*x', "
             "'sin(x)*exp(x)', 'x**2 - 4'. Use '**' for powers and write "
-            "multiplication explicitly ('2*x', not '2x'). For 'solve', give "
+            "multiplication explicitly ('2*x', not '2x'). Expressions are limited to "
+            "500 characters, 128 AST nodes, 32 nesting levels, 256-digit integers, "
+            "and integer exponents of +/-1024. For 'solve', give "
             "the equation expression assumed equal to 0 (e.g. 'x**2 - 4') "
             "or use 'lhs = rhs' form."
         ),

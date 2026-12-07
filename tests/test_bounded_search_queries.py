@@ -46,6 +46,49 @@ def test_search_queries_node_dedupes_and_clamps_batch(isolated_settings):
     assert result["messages"][0].tool_call_id == "call_live_web_search"
 
 
+def test_search_queries_passes_turn_deadline_via_injected_config(isolated_settings):
+    received = []
+
+    def discover(query, _settings, _provider, *, deadline_at=None):
+        received.append((query, deadline_at))
+        return ["https://results.test/a"]
+
+    tool = build_web_search_tool(isolated_settings(), discovery=discover)
+    node = search_queries_factory([tool], max_concurrency=1)
+
+    node(
+        {
+            "messages": [_search_call("Q1")],
+            "search_queries": ["Q1"],
+            "web_turn_deadline_at": 1_800_000_000.0,
+        }
+    )
+
+    assert received == [("Q1", 1_800_000_000.0)]
+
+
+def test_search_queries_skips_new_provider_calls_after_deadline(isolated_settings):
+    calls = []
+
+    def discover(query, _settings, _provider):
+        calls.append(query)
+        return ["https://results.test/a"]
+
+    tool = build_web_search_tool(isolated_settings(), discovery=discover)
+    node = search_queries_factory([tool])
+
+    result = node(
+        {
+            "messages": [_search_call("Q1")],
+            "search_queries": ["Q1"],
+            "web_turn_deadline_at": 1,
+        }
+    )
+
+    assert calls == []
+    assert result["web_search_results"] == []
+
+
 def test_search_queries_preserves_tool_result_metadata(isolated_settings):
     def discover(_query, _settings, _provider):
         return [

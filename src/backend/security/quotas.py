@@ -194,8 +194,14 @@ class QuotaManager:
         self,
         principal: Principal,
         charge: QuotaCharge | None = None,
+        *,
+        commit: bool = True,
     ) -> QuotaLease:
-        """Atomically enforce rolling usage and active-call bounds."""
+        """Atomically enforce rolling usage and active-call bounds.
+
+        ``commit=False`` performs a preflight without appending usage. The
+        returned lease must still be released; no budget is consumed.
+        """
 
         usage = charge or QuotaCharge()
         now = self._time()
@@ -221,15 +227,34 @@ class QuotaManager:
             ):
                 raise QuotaExceededError()
 
-            principal_window.append(now, usage)
-            if tenant_window is not None:
-                tenant_window.append(now, usage)
+            if commit:
+                principal_window.append(now, usage)
+                if tenant_window is not None:
+                    tenant_window.append(now, usage)
             self._active_principals[principal_key] = (
                 self._active_principals.get(principal_key, 0) + 1
             )
             if tenant_key is not None:
                 self._active_tenants[tenant_key] = self._active_tenants.get(tenant_key, 0) + 1
         return QuotaLease(self, principal_key, tenant_key)
+
+    def record_usage(self, principal: Principal, charge: QuotaCharge) -> None:
+        """Settle work already performed, even when it crosses a rolling limit.
+
+        Model calls preflight their estimated input before invocation. Provider
+        usage is known only afterwards and must not turn a successful response
+        into a synthetic failure or discard real consumption. The next preflight
+        sees the settled total and rejects further work until the window expires.
+        No concurrency lease is created by this accounting-only operation.
+        """
+
+        now = self._time()
+        principal_key = (principal.tenant_id, principal.principal_id)
+        tenant_key = principal.tenant_id
+        with self._lock:
+            self._window(self._principal_windows, principal_key, now).append(now, charge)
+            if tenant_key is not None:
+                self._window(self._tenant_windows, tenant_key, now).append(now, charge)
 
     def _window(
         self,
@@ -263,12 +288,17 @@ class QuotaManager:
                 _decrement(self._active_tenants, tenant_key)
 
 
+def estimate_tokens_from_chars(char_count: int) -> int:
+    """Estimate tokens from a non-negative character count for fallback metering."""
+
+    count = max(0, int(char_count))
+    return max(1, math.ceil(count / 4)) if count else 0
+
+
 def estimate_token_units(text: str | None) -> int:
     """Return a deterministic conservative token estimate for quota charging."""
 
-    if not text:
-        return 0
-    return max(1, math.ceil(len(text) / 4))
+    return 0 if not text else estimate_tokens_from_chars(len(text))
 
 
 def estimated_cost_units(charge: QuotaCharge) -> int:
@@ -301,5 +331,6 @@ __all__ = [
     "QuotaLimits",
     "QuotaManager",
     "estimate_token_units",
+    "estimate_tokens_from_chars",
     "estimated_cost_units",
 ]

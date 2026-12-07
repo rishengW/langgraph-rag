@@ -10,7 +10,7 @@ from langchain_core.messages import ToolMessage
 
 from ...web_search.query_constraints import validate_query_candidate
 from ...web_search.query_prep import plan_search_queries
-from ..edges import WEB_SEARCH_TOOL_NAME
+from ..edges import WEB_SEARCH_TOOL_NAME, _web_turn_deadline_exceeded
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +59,22 @@ def search_queries_factory(
                 ]
             return update
 
+        if _web_turn_deadline_exceeded(state):
+            update = {
+                "search_queries": queries,
+                "web_search_results": [],
+                "web_search_result_metadata": [],
+            }
+            if tool_call is not None:
+                update["messages"] = [
+                    ToolMessage(
+                        content="Skipped expanded web search because the web turn deadline was reached.",
+                        name=WEB_SEARCH_TOOL_NAME,
+                        tool_call_id=str(tool_call.get("id") or "bounded_web_search"),
+                    )
+                ]
+            return update
+
         worker_count = min(len(queries), concurrency_limit)
 
         def invoke(query: str) -> tuple[str, list[dict[str, Any]]]:
@@ -71,7 +87,8 @@ def search_queries_factory(
                         "args": args,
                         "id": "bounded_web_search_result",
                         "type": "tool_call",
-                    }
+                    },
+                    config=_search_tool_config(state),
                 )
             except Exception as exc:  # noqa: BLE001 - one failed query must not cancel the batch
                 logger.warning("Live web search failed for %r: %s", query, exc)
@@ -107,6 +124,15 @@ def search_queries_factory(
         return update
 
     return search_queries
+
+
+def _search_tool_config(state: dict[str, Any]) -> dict[str, Any]:
+    """Pass the turn budget through config, outside the model-visible schema."""
+
+    value = state.get("web_turn_deadline_at")
+    if not isinstance(value, int | float) or value <= 0:
+        return {}
+    return {"configurable": {"web_turn_deadline_at": float(value)}}
 
 
 def _find_search_tool(tools: Sequence[Any]) -> Any:

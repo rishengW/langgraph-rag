@@ -101,6 +101,12 @@ from .pdf_edit import (
     edit_pdf_document,
 )
 from .pdf_file import PdfFileInput, build_pdf_tool
+from .pdf_create import (
+    PdfContentBlock,
+    PdfCreateInput,
+    build_pdf_create_tools,
+    create_pdf_document,
+)
 from .php_edit import build_php_edit_tools
 from .php_file import build_php_file_tool
 from .powerpoint_edit import (
@@ -375,6 +381,7 @@ __all__ = [
     "build_number_theory_tool",
     "build_recall_memory_tool",
     "build_save_memory_tool",
+    "build_pdf_create_tools",
     "build_pdf_edit_tools",
     "build_pdf_tool",
     "build_powerpoint_edit_tools",
@@ -417,6 +424,9 @@ __all__ = [
     "build_wikipedia_tool",
     "build_word_edit_tools",
     "create_word_document",
+    "create_pdf_document",
+    "PdfContentBlock",
+    "PdfCreateInput",
     "build_word_tool",
     "build_zip_tools",
     "edit_powerpoint",

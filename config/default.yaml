@@ -70,6 +70,18 @@ web_search_max_results: 20
 web_search_provider_timeout_seconds: 8
 web_search_api_timeout_seconds: 20
 web_search_deadline_seconds: 30
+web_search_proxy_url: ""
+web_search_proxy_fallback_only: true
+web_search_reader_url: ""
+web_search_reader_api_key: ""
+web_search_total_deadline_seconds: 60
+web_search_http_max_retries: 1
+# Provider secrets stay empty here; set them only through environment variables.
+serper_api_key: ""
+brave_search_api_key: ""
+tavily_api_key: ""
+bing_search_api_key: ""
+bing_search_endpoint: "https://api.bing.microsoft.com/v7.0/search"
 # REFACTOR: Canonical top-ranked search URLs to fetch before indexing.
 web_search_top_k: 6
 web_search_min_url_score: 45
@@ -87,6 +99,22 @@ web_search_js_fallback_domains:
   - apps.microsoft.com
   - deepseek.net
 web_search_js_force_domains: []
+web_search_js_retry_budget: 2
+web_search_js_retry_on_load_failure: false
+web_search_min_successful_pages: 2
+# Structural page filtering based on measured content, not URL-shape guesses.
+web_search_structure_filter_enabled: true
+web_search_max_link_density: 0.5
+web_search_min_content_words: 60
+# Optional embedding-based relevance layer; disabled to avoid a local model load.
+web_search_semantic_filter_enabled: false
+web_search_semantic_model: "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+web_search_semantic_min_similarity: 0.35
+web_search_cross_encoder_min_score: 0.5
+web_search_bm25_cross_encoder_weight: 0.75
+# Adaptive per-domain fetch reputation; a ranking prior, never a rejection.
+web_search_domain_reputation_enabled: true
+web_search_domain_reputation_min_samples: 5
 weather_enabled: false
 stock_enabled: false
 currency_enabled: false
@@ -100,15 +128,25 @@ linalg_enabled: false
 number_theory_enabled: false
 datetime_enabled: false
 summarize_url_enabled: false
+web_fetch_enabled: false
 file_read_enabled: false
 file_read_root: "."
 file_read_max_bytes: 5000000
+upload_max_request_bytes: 50000000
+upload_max_files: 10
 # C .c/.h editing. Needs file_read_enabled too; writes a session-scoped copy
 # and never overwrites the uploaded source.
 c_edit_enabled: false
 # Word .docx editing. Needs file_read_enabled too; writes a new .docx next to
 # the uploaded source and never overwrites it.
 word_edit_enabled: false
+# Enables two independent session-scoped PDF tools:
+# - create_pdf_document: create a NEW PDF from structured text (not DOCX-to-PDF)
+# - edit_pdf_document: annotate, watermark, merge/extract, fill forms, metadata
+# Both require file_read_enabled; existing files are never overwritten.
+pdf_edit_enabled: false
+# Optional Unicode .ttf/.ttc font for PDF creation; empty uses system fonts.
+pdf_font_path: ""
 # PowerPoint .pptx inspection/editing. Needs file_read_enabled too.
 powerpoint_edit_enabled: false
 # Excel .xlsx creation. Needs file_read_enabled and an artifact-tool runtime.
@@ -201,6 +239,7 @@ wikipedia_user_agent: "langgraph-rag/1.0 (contact: configure WIKIPEDIA_USER_AGEN
 page_load_timeout: 15
 page_load_max_concurrency: 8
 page_load_cache_ttl_seconds: 0
+page_load_failure_cache_ttl_seconds: 60
 # REFACTOR: Conservative pre-index filtering for loaded source documents.
 document_quality_filter_enabled: true
 document_quality_min_text_length: 80

@@ -31,7 +31,13 @@ SECRET_PATTERNS: Final[tuple[tuple[str, re.Pattern[str]], ...]] = (
     (
         "assigned_secret",
         re.compile(
-            r"[\w.-]*(?:password|passwd|secret|api[_-]?key|token)[\w.-]*\s*[:=]\s*\S{8,}",
+            # Accept env-style assignments and quoted JSON keys, including
+            # provider-prefixed names such as DASHSCOPE_API_KEY. Quoted values
+            # may contain spaces; unquoted values retain the old non-space form.
+            r"(?<![A-Za-z0-9])[\"']?(?:[A-Za-z_][\w.-]*?)?"
+            r"(?:password|passwd|secret|api[_-]?key|authorization|token)"
+            r"[\"']?\s*[:=]\s*"
+            r"(?:\"[^\"]{8,}\"|'[^']{8,}'|[^\s,;\"']{8,})",
             re.IGNORECASE,
         ),
     ),

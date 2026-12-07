@@ -245,6 +245,9 @@ class SessionEditingToolProvider(FactoryToolProvider):
                 *tools.build_word_edit_tools(
                     settings, session_root=session_root, thread_id=thread_id
                 ),
+                *tools.build_pdf_create_tools(
+                    settings, session_root=session_root, thread_id=thread_id
+                ),
                 *tools.build_pdf_edit_tools(
                     settings, session_root=session_root, thread_id=thread_id
                 ),
@@ -472,7 +475,7 @@ def _builtin_risk(tool: BaseTool) -> RiskLevel:
         "compute_statistics",
         "linear_algebra",
         "number_theory",
-        "date_time",
+        "calculate_datetime",
     }:
         return "execute"
     return "read"

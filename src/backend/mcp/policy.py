@@ -24,6 +24,10 @@ from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool
 from pydantic import ConfigDict, Field, ValidationError
 
+from src.backend.security import charge_usage
+from src.errors import QuotaExceededError
+from src.utils.redaction import REDACTED, redact_sensitive_text
+
 from .models import ToolDescriptor, ToolPolicyError
 from .observability import MCPObservability, ObservationEvent, ObservationSignal
 from .telemetry import (
@@ -34,11 +38,6 @@ from .telemetry import (
     ToolOutcome,
 )
 
-_SECRET_PATTERN = re.compile(
-    r"(?i)\b(api[_ -]?key|authorization|bearer|access[_ -]?token|"
-    r"refresh[_ -]?token|client[_ -]?secret)\b"
-    r"(\s*[\"']?\s*[:=]\s*[\"']?|\s+)(?:bearer\s+)?[^\s,;\"'&]+"
-)
 _SENSITIVE_KEYS = frozenset(
     {
         "apikey",
@@ -48,6 +47,9 @@ _SENSITIVE_KEYS = frozenset(
         "refreshtoken",
         "clientsecret",
         "password",
+        "passwd",
+        "secret",
+        "token",
     }
 )
 _OUTCOME_BY_CODE: Mapping[str, ToolOutcome] = MappingProxyType(
@@ -59,7 +61,7 @@ _OUTCOME_BY_CODE: Mapping[str, ToolOutcome] = MappingProxyType(
     }
 )
 _TRUNCATION_MARKER = "...[tool output truncated]"
-_REDACTED = "[REDACTED]"
+_REDACTED = REDACTED
 _CANONICAL_INBOUND_TOOL_NAMES = frozenset({"rag_ask", "rag_web_search_answer"})
 
 
@@ -487,6 +489,7 @@ class ToolExecutionPipeline:
             self._observe_authorization(descriptor, principal, started, generation, request_id)
             self._validate_input(tool, descriptor, tool_input)
             lease = self._limiter.acquire(principal, time.monotonic())
+            charge_usage(tool_calls=1)
             remaining = self._remaining(started)
             context = copy_context()
             future = self._executor.submit(
@@ -518,7 +521,7 @@ class ToolExecutionPipeline:
         except ToolPolicyError as exc:
             outcome = _OUTCOME_BY_CODE.get(exc.code, "failed")
             raise
-        except (KeyboardInterrupt, SystemExit):
+        except (KeyboardInterrupt, SystemExit, QuotaExceededError):
             raise
         except BaseException as exc:
             raise ToolPolicyError(
@@ -551,6 +554,7 @@ class ToolExecutionPipeline:
             self._observe_authorization(descriptor, principal, started, generation, request_id)
             self._validate_input(tool, descriptor, tool_input)
             lease = self._limiter.acquire(principal, time.monotonic())
+            charge_usage(tool_calls=1)
             try:
                 async with asyncio.timeout(self._remaining(started)):
                     value = await _ainvoke_original(tool, tool_input, config)
@@ -568,7 +572,7 @@ class ToolExecutionPipeline:
         except ToolPolicyError as exc:
             outcome = _OUTCOME_BY_CODE.get(exc.code, "failed")
             raise
-        except (KeyboardInterrupt, SystemExit):
+        except (KeyboardInterrupt, SystemExit, QuotaExceededError):
             raise
         except BaseException as exc:
             raise ToolPolicyError(
@@ -657,7 +661,7 @@ class ToolExecutionPipeline:
         )
 
     def _redact(self, value: str) -> str:
-        redacted = _SECRET_PATTERN.sub(lambda match: f"{match.group(1)}={_REDACTED}", value)
+        redacted = redact_sensitive_text(value)
         for secret in self._redaction_values:
             redacted = redacted.replace(secret, _REDACTED)
         return redacted
@@ -944,7 +948,12 @@ def _truncate_chars(value: str, maximum: int) -> str:
 
 def _is_sensitive_key(value: str) -> bool:
     normalized = re.sub(r"[^a-z0-9]", "", value.lower())
-    return normalized in _SENSITIVE_KEYS
+    # Provider prefixes are common (DASHSCOPE_API_KEY, OPENAI_API_KEY). Match
+    # the complete key or a sensitive suffix, not arbitrary substrings such as
+    # "secretary" or "token_count".
+    return normalized in _SENSITIVE_KEYS or any(
+        normalized.endswith(key) for key in _SENSITIVE_KEYS
+    )
 
 
 def _validate_identity(value: str, kind: str) -> None:

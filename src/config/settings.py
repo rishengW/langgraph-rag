@@ -85,7 +85,7 @@ class Settings:
     planning_critic_threshold: float = 0.7
     web_search_enabled: bool = True
     web_search_llm_query_rewrite_enabled: bool = False
-    web_search_provider: str = "bing"
+    web_search_provider: str = "tavily"
     # Optional priority list. Configured key-backed providers are
     # automatically placed first for Mandarin queries even when this is empty.
     web_search_providers: list[str] = field(default_factory=list)
@@ -94,6 +94,20 @@ class Settings:
     web_search_provider_timeout_seconds: int = 8
     web_search_api_timeout_seconds: int = 20
     web_search_deadline_seconds: int = 30
+    # Optional administrator-controlled HTTP(S) proxy for page content only.
+    # Search provider APIs and other tools never inherit this setting.
+    web_search_proxy_url: str = ""
+    # When enabled, try a direct fetch first and use the configured proxy only
+    # for URLs that fail with a retryable network error.
+    web_search_proxy_fallback_only: bool = True
+    # Optional remote reading service for JS-heavy or anti-bot pages. When set,
+    # JS fallback delegates to this service instead of launching local Chromium.
+    web_search_reader_url: str = ""
+    web_search_reader_api_key: str = ""
+    # Shared wall-clock budget for the lightweight web-search graph turn.
+    web_search_total_deadline_seconds: int = 60
+    # Bounded retry for transient HTTP page loads; JS renders never use it.
+    web_search_http_max_retries: int = 1
     serper_api_key: str = ""
     brave_search_api_key: str = ""
     tavily_api_key: str = ""
@@ -122,6 +136,12 @@ class Settings:
     # unreadable HTTP result rather than by a domain list, so it needs its own
     # budget to keep a bad turn from spending the whole deadline in Chromium.
     web_search_js_retry_budget: int = 2
+    # Pure network/policy failures do not get a browser retry by default: the
+    # renderer would only pay the same timeout again. JS/login shells still retry.
+    web_search_js_retry_on_load_failure: bool = False
+    # Enough usable pages stop the remaining slow URLs from delaying the answer.
+    # 0 disables early return and waits for the whole batch.
+    web_search_min_successful_pages: int = 2
     # REFACTOR: Dynamic structural page filtering replaces URL-shape guessing.
     web_search_structure_filter_enabled: bool = True
     web_search_max_link_density: float = 0.5
@@ -132,6 +152,11 @@ class Settings:
     web_search_semantic_filter_enabled: bool = False
     web_search_semantic_model: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
     web_search_semantic_min_similarity: float = 0.35
+    # Raw TextReRank relevance threshold for admitting lexical-borderline pages.
+    # Provider failures keep the original rejection (fail closed).
+    web_search_cross_encoder_min_score: float = 0.5
+    # Weight of the semantic score in the BM25 + cross-encoder admission blend.
+    web_search_bm25_cross_encoder_weight: float = 0.75
     # REFACTOR: Adaptive per-domain reputation prior learned from fetch outcomes.
     web_search_domain_reputation_enabled: bool = True
     web_search_domain_reputation_min_samples: int = 5
@@ -151,15 +176,23 @@ class Settings:
     file_read_enabled: bool = False
     file_read_root: str = "."
     file_read_max_bytes: int = 5_000_000
+    # Multipart body and batch-count limits for chat uploads. The body cap is
+    # enforced by ASGI middleware before Starlette parses uploaded files.
+    upload_max_request_bytes: int = 50_000_000
+    upload_max_files: int = 10
     # Word .docx creation and editing. Off by default and opt-in on top of
     # file_read_enabled. Writes are confined to the current chat session's
     # upload directory and never overwrite an existing file.
     word_edit_enabled: bool = False
     powerpoint_edit_enabled: bool = False
-    # PDF editing (annotations, watermarks, merge/extract, form fill). Off by
-    # default and opt-in on top of file_read_enabled. Like the other editors it
-    # writes a session-scoped copy and never overwrites the uploaded source.
+    # Enables two independent PDF tools: create_pdf_document for new PDFs and
+    # edit_pdf_document for annotations, watermarks, merge/extract, form fill,
+    # and metadata. Off by default and opt-in on top of file_read_enabled.
+    # Writes are session-scoped and never overwrite the uploaded source.
     pdf_edit_enabled: bool = False
+    # Optional Unicode .ttf/.ttc font for newly created PDFs. An empty value
+    # uses known system fonts; ASCII-only documents can use Helvetica.
+    pdf_font_path: str = ""
     # Excel .xlsx creation. Uses a configured Node runtime and node_modules
     # directory containing @oai/artifact-tool; output stays session-scoped.
     excel_create_enabled: bool = False
@@ -269,6 +302,8 @@ class Settings:
     # top_k above 4 wait for a second sequential wave of slow pages.
     page_load_max_concurrency: int = 8
     page_load_cache_ttl_seconds: int = 0
+    # Short degradation window for recently failed URLs; 0 disables it.
+    page_load_failure_cache_ttl_seconds: int = 60
     # REFACTOR: Pre-index document quality filtering defaults to conservative checks.
     document_quality_filter_enabled: bool = True
     document_quality_min_text_length: int = 80

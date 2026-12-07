@@ -1,8 +1,9 @@
 """Deterministic lexical relevance scoring for memory recall.
 
-Pure functions, no ``Settings`` and no I/O. ``rank_records`` is the single
-ordering authority: explicit recall, keyword-based forget, and automatic recall
-injection all call it, so the three cannot drift apart.
+Pure functions, no ``Settings`` and no I/O. ``rank_records`` is the shared
+ordering authority for explicit recall and automatic injection. Destructive
+forget adds a stricter tokenizer plus all-term and ambiguity guards on top of
+that ranking, so safety checks do not change ordinary recall behavior.
 
 Matching is substring-based against the normalized content and tags rather than
 token-equality. This project handles Mandarin queries heavily, and CJK text has
@@ -16,6 +17,96 @@ from collections.abc import Iterable, Sequence
 from datetime import datetime
 
 from .models import MAX_QUERY_TERMS, MIN_TERM_CHARS, MemoryRecord
+
+# These terms carry no useful identity for a destructive keyword delete. Keep
+# recall's lexical behavior unchanged; the stricter list is used only by forget.
+FORGET_STOPWORDS = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "are",
+        "as",
+        "at",
+        "be",
+        "by",
+        "for",
+        "from",
+        "in",
+        "is",
+        "it",
+        "its",
+        "of",
+        "on",
+        "or",
+        "that",
+        "the",
+        "this",
+        "to",
+        "was",
+        "were",
+        "with",
+        "about",
+        "all",
+        "any",
+        "anything",
+        "everything",
+        "something",
+        "my",
+        "mine",
+        "your",
+        "yours",
+        "please",
+        "forget",
+        "delete",
+        "remove",
+        "memory",
+        "memories",
+        "note",
+        "notes",
+        "record",
+        "records",
+        "user",
+        "users",
+        "information",
+        "info",
+        "thing",
+        "things",
+        "stuff",
+        "的",
+        "了",
+        "和",
+        "与",
+        "或",
+        "及",
+        "我",
+        "你",
+        "他",
+        "她",
+        "它",
+        "我们",
+        "我的",
+        "你的",
+        "记忆",
+        "记录",
+        "信息",
+        "内容",
+        "东西",
+        "事情",
+        "一些",
+        "所有",
+        "全部",
+        "相关",
+        "关于",
+        "删除",
+        "忘记",
+        "一下",
+        "请",
+        "帮我",
+        "什么",
+    }
+)
+_FORGET_PUNCTUATION = "\"'.,!?;:，。！？；：、（）()[]{}<>"
 
 
 def normalize_content(text: str) -> str:
@@ -36,6 +127,21 @@ def derive_query_terms(query: str) -> tuple[str, ...]:
         terms.append(token)
         if len(terms) >= MAX_QUERY_TERMS:
             break
+    return tuple(terms)
+
+
+def derive_forget_terms(query: str) -> tuple[str, ...]:
+    """Return distinctive terms that are safe to use for a destructive query.
+
+    Stopwords and punctuation-only terms are removed without changing the
+    ordinary recall tokenizer. An empty result must always refuse deletion.
+    """
+
+    terms: list[str] = []
+    for term in derive_query_terms(query):
+        normalized = term.strip(_FORGET_PUNCTUATION)
+        if normalized and normalized not in FORGET_STOPWORDS:
+            terms.append(normalized)
     return tuple(terms)
 
 
@@ -100,6 +206,8 @@ def timestamp_epoch(timestamp: str) -> float:
 
 
 __all__ = [
+    "FORGET_STOPWORDS",
+    "derive_forget_terms",
     "derive_query_terms",
     "normalize_content",
     "rank_records",

@@ -173,6 +173,11 @@ def test_rank_records_tolerates_unparseable_timestamp():
         ("API_KEY: 0123456789abcdef", "assigned_secret"),
         ("db_passwd = s3cret-value", "assigned_secret"),
         ("my token: abcdefghijkl", "assigned_secret"),
+        ('{"api_key": "fake-secret-123"}', "assigned_secret"),
+        ('{"DASHSCOPE_API_KEY": "fake-secret-123"}', "assigned_secret"),
+        ("DASHSCOPE_API_KEY=fake-secret-123", "assigned_secret"),
+        ("{'client_secret': 'secret with spaces'}", "assigned_secret"),
+        ('{"password": "hunter2hunter2"}', "assigned_secret"),
     ],
 )
 def test_find_secret_match_detects_each_pattern(text, expected):

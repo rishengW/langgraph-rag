@@ -22,3 +22,14 @@ supported choices. The configured default provider is `tavily`, which requires
 `tavily_api_key`; without that key it is skipped. Automatic HTML fallback uses
 Bing/Baidu only. DuckDuckGo is manual-only: select it as `web_search_provider`
 or include it in `web_search_providers`.
+
+## Outbound fetch safety
+
+All production HTTP, PDF, and Playwright content loaders use the public
+destination policy in `src/utils/url_security.py`. It accepts only public HTTP(S)
+destinations, rejects credentials and non-public hosts/IPs, resolves DNS on every
+request, validates redirect targets, and checks the connected socket peer against
+the approved DNS answers. Private networks, loopback, link-local addresses,
+cloud metadata endpoints, and DNS-rebinding peers are refused. This policy also
+applies to `web_fetch`, `summarize_url`, and the shared RAG document loader; an
+explicit private-source allowlist is not currently supported.

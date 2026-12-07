@@ -54,7 +54,7 @@ def _simple_metadata(metadata: Any) -> dict[str, Any]:
     return {
         str(key): value
         for key, value in metadata.items()
-        if isinstance(value, (str, int, float, bool))
+        if isinstance(value, str | int | float | bool)
     }
 
 
@@ -119,7 +119,10 @@ def split_documents_hierarchical(
         parent = leaf.parent_node
         metadata["parent_id"] = parent.node_id if parent is not None else ""
         child_documents.append(
-            Document(page_content=leaf.get_content(metadata_mode=_metadata_mode_none()), metadata=metadata)
+            Document(
+                page_content=leaf.get_content(metadata_mode=_metadata_mode_none()),
+                metadata=metadata,
+            )
         )
 
     logger.info(
@@ -327,6 +330,7 @@ def load_and_split_hierarchical_documents(
     chunk_context_config: Any | None = None,
     chat_model: Any | None = None,
     chunk_context_cache: Any | None = None,
+    proxy_url: str = "",
     hierarchical_config: HierarchicalSplitConfig,
 ) -> tuple[list[Document], Any]:
     """Hierarchical variant of ``load_and_split_documents``.
@@ -348,6 +352,7 @@ def load_and_split_hierarchical_documents(
         page_load_cache_ttl_seconds=page_load_cache_ttl_seconds,
         document_cache=document_cache,
         loader_factory=loader_factory or default_loader_factory,
+        proxy_url=proxy_url,
     )
     docs = filter_quality_documents(docs, quality_config, embeddings=embeddings)
     if not docs:
@@ -357,11 +362,7 @@ def load_and_split_hierarchical_documents(
         )
 
     children, docstore = split_documents_hierarchical(docs, hierarchical_config)
-    if (
-        chunk_context_config is not None
-        and chunk_context_config.enabled
-        and chat_model is not None
-    ):
+    if chunk_context_config is not None and chunk_context_config.enabled and chat_model is not None:
         children = apply_chunk_context(
             children,
             config=chunk_context_config,

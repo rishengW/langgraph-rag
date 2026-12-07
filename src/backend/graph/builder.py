@@ -54,6 +54,7 @@ from .nodes import (
     subgoal_dispatcher_node,
     subgoal_worker_node,
     web_answer_factory,
+    web_turn_budget_node,
 )
 from .state import ChatState
 
@@ -467,8 +468,10 @@ def build_lightweight_graph(
             ),
         )
 
+    workflow.add_node("web_turn_budget", web_turn_budget_node(settings))
+    workflow.add_edge(START, "web_turn_budget")
     workflow.add_conditional_edges(
-        START,
+        "web_turn_budget",
         route_direct_fetch,
         {"merge": "merge", "agent": "planner" if planning_enabled else "agent"},
     )

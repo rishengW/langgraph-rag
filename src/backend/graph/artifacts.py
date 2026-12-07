@@ -29,6 +29,7 @@ TXT_MIME_TYPE = "text/plain"
 MARKDOWN_MIME_TYPE = "text/markdown"
 XLSX_MIME_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 PPTX_MIME_TYPE = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+PDF_MIME_TYPE = "application/pdf"
 
 MAX_TITLE_CHARS = 120
 MAX_LABEL_CHARS = 160
@@ -51,6 +52,7 @@ _FILE_MIME_TYPES = {
     ".md": MARKDOWN_MIME_TYPE,
     ".xlsx": XLSX_MIME_TYPE,
     ".pptx": PPTX_MIME_TYPE,
+    ".pdf": PDF_MIME_TYPE,
 }
 
 
@@ -827,6 +829,7 @@ __all__ = [
     "MAX_STEPS",
     "MAX_THREAD_ID_CHARS",
     "MARKDOWN_MIME_TYPE",
+    "PDF_MIME_TYPE",
     "TXT_MIME_TYPE",
     "XLSX_MIME_TYPE",
     "PPTX_MIME_TYPE",

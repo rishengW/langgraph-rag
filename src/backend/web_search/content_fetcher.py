@@ -15,9 +15,13 @@ from bs4 import BeautifulSoup
 from langchain_community.document_loaders import WebBaseLoader
 from langchain_core.documents import Document
 
+from src.utils.url_security import configure_public_session
+
 from ..rag.document_loader import (
     LoaderFactory,
     SourceDocumentCache,
+    SourceLoadDeadlineError,
+    _remaining_load_timeout,
     default_loader_factory,
     load_source_documents,
 )
@@ -56,6 +60,9 @@ class FetchedPage:
     fetch_method: str = "http"
     publication_date: date | None = None
     structure: PageStructure = field(default_factory=PageStructure)
+    # True when the loader produced no document at all (network/policy failure),
+    # as opposed to a document whose extracted text was merely too thin.
+    load_failed: bool = False
 
 
 class WebPageFetchError(RuntimeError):
@@ -81,6 +88,15 @@ def fetch_pages(
     js_retry_budget: int = 2,
     max_link_density: float = DEFAULT_MAX_LINK_DENSITY,
     min_content_words: int = DEFAULT_MIN_CONTENT_WORDS,
+    deadline_at: float | None = None,
+    http_max_retries: int = 0,
+    min_successful_pages: int = 0,
+    failure_cache_ttl_seconds: int = 0,
+    js_retry_on_load_failure: bool = False,
+    proxy_url: str = "",
+    proxy_fallback_only: bool = False,
+    reader_url: str = "",
+    reader_api_key: str = "",
 ) -> list[FetchedPage]:
     """Fetch URLs with the shared loader and return prompt-ready page text.
 
@@ -112,6 +128,19 @@ def fetch_pages(
     ordered_urls = [url for url in urls if url]
     if not ordered_urls:
         return []
+    try:
+        timeout = _remaining_load_timeout(int(timeout), deadline_at)
+    except SourceLoadDeadlineError as exc:
+        return [
+            FetchedPage(
+                url=url,
+                title="",
+                text="",
+                fetch_time_ms=0,
+                error=f"turn_deadline_exceeded: {exc}",
+            )
+            for url in ordered_urls
+        ]
 
     policies = {
         url: resolve_fetch_policy(
@@ -124,13 +153,19 @@ def fetch_pages(
     }
     http_urls = [url for url in ordered_urls if not policies[url].force_js]
     force_js_urls = [url for url in ordered_urls if policies[url].force_js]
-    effective_loader_factory = _policy_http_loader_factory(policies, loader_factory)
+    effective_loader_factory = _policy_http_loader_factory(
+        policies, loader_factory, proxy_url=proxy_url, proxy_fallback_only=proxy_fallback_only
+    )
 
     started_at = time.monotonic()
     # HTTP and forced-JS loads run concurrently: the two batches touch
     # disjoint URL sets, so the JS round-trip no longer waits behind the
     # (typically larger) HTTP batch.
-    js_factory = js_loader_factory or playwright_loader_factory
+    js_factory = js_loader_factory or _build_js_factory(
+        proxy_url=proxy_url,
+        reader_url=reader_url,
+        reader_api_key=reader_api_key,
+    )
     with ThreadPoolExecutor(max_workers=2) as pool:
         http_future = pool.submit(
             _load_documents,
@@ -140,12 +175,19 @@ def fetch_pages(
             max_concurrent_loads=max_concurrent_loads,
             document_cache=document_cache,
             loader_factory=effective_loader_factory,
+            deadline_at=deadline_at,
+            max_retries=http_max_retries,
+            min_successful_urls=min_successful_pages,
+            failure_cache_ttl_seconds=failure_cache_ttl_seconds,
+            proxy_url=proxy_url,
+            proxy_fallback_only=proxy_fallback_only,
         )
         js_future = pool.submit(
             _load_js_documents,
             force_js_urls,
             timeout=timeout,
             loader_factory=js_factory,
+            deadline_at=deadline_at,
         )
         documents, load_error = http_future.result()
         js_documents, js_load_error = js_future.result()
@@ -178,6 +220,10 @@ def fetch_pages(
         policies=policies,
         max_link_density=max_link_density,
         min_content_words=min_content_words,
+        deadline_at=deadline_at,
+        http_max_retries=http_max_retries,
+        proxy_url=proxy_url,
+        proxy_fallback_only=proxy_fallback_only,
     )
     pages = _retry_pages_with_js_fallback(
         pages,
@@ -192,6 +238,8 @@ def fetch_pages(
         js_retry_budget=js_retry_budget,
         max_link_density=max_link_density,
         min_content_words=min_content_words,
+        deadline_at=deadline_at,
+        js_retry_on_load_failure=js_retry_on_load_failure,
     )
     for page in pages:
         logger.info(
@@ -278,7 +326,7 @@ def _walk_json_ld_text(value: Any) -> list[str]:
             if isinstance(text, str) and len(normalize_whitespace(text)) >= 40:
                 texts.append(text)
         for nested in value.values():
-            if isinstance(nested, (dict, list)):
+            if isinstance(nested, dict | list):
                 texts.extend(_walk_json_ld_text(nested))
     elif isinstance(value, list):
         for nested in value:
@@ -371,6 +419,12 @@ def _load_documents(
     max_concurrent_loads: int,
     document_cache: SourceDocumentCache | None,
     loader_factory: LoaderFactory,
+    deadline_at: float | None = None,
+    max_retries: int = 0,
+    min_successful_urls: int = 0,
+    failure_cache_ttl_seconds: int = 0,
+    proxy_url: str = "",
+    proxy_fallback_only: bool = False,
 ) -> tuple[list[Document], str | None]:
     if not urls:
         return [], None
@@ -383,6 +437,12 @@ def _load_documents(
             page_load_cache_ttl_seconds=cache_ttl_seconds,
             document_cache=document_cache,
             loader_factory=loader_factory,
+            deadline_at=deadline_at,
+            max_retries=max_retries,
+            min_successful_urls=min_successful_urls,
+            failure_cache_ttl_seconds=failure_cache_ttl_seconds,
+            proxy_url=proxy_url,
+            proxy_fallback_only=proxy_fallback_only,
         )
     except Exception as exc:
         return [], str(exc)
@@ -394,6 +454,7 @@ def _load_js_documents(
     *,
     timeout: float,
     loader_factory: LoaderFactory,
+    deadline_at: float | None = None,
 ) -> tuple[list[Document], str | None]:
     documents: list[Document] = []
     errors: list[str] = []
@@ -406,6 +467,8 @@ def _load_js_documents(
             max_concurrent_loads=1,
             document_cache=None,
             loader_factory=loader_factory,
+            deadline_at=deadline_at,
+            max_retries=0,
         )
         if error:
             errors.append(f"{url}: {error}")
@@ -433,9 +496,35 @@ def _normalize_js_documents(
     return normalized
 
 
+def _build_js_factory(
+    *,
+    proxy_url: str,
+    reader_url: str,
+    reader_api_key: str,
+) -> LoaderFactory:
+    """Prefer the remote reader when configured; otherwise use local Playwright."""
+
+    if reader_url.strip():
+        from .reader_client import remote_reader_factory
+
+        return lambda url, page_timeout: remote_reader_factory(
+            url,
+            page_timeout,
+            reader_url=reader_url.strip(),
+            api_key=reader_api_key,
+        )
+
+    return lambda url, page_timeout: playwright_loader_factory(
+        url, page_timeout, proxy_url=proxy_url
+    )
+
+
 def _policy_http_loader_factory(
     policies: dict[str, FetchPolicy],
     loader_factory: LoaderFactory,
+    *,
+    proxy_url: str = "",
+    proxy_fallback_only: bool = False,
 ) -> LoaderFactory:
     if loader_factory is not default_loader_factory:
         return loader_factory
@@ -450,15 +539,24 @@ def _policy_http_loader_factory(
                 url,
                 page_timeout,
                 headers=policy.request_headers if policy else None,
+                proxy_url=proxy_url,
             )
         if not policy or not policy.request_headers:
-            return default_loader_factory(url, page_timeout)
-        return WebBaseLoader(
-            url,
-            requests_kwargs={
-                "timeout": page_timeout,
-                "headers": dict(policy.request_headers),
-            },
+            return default_loader_factory(
+                url,
+                page_timeout,
+                proxy_url=proxy_url,
+                proxy_fallback_only=proxy_fallback_only,
+            )
+        return configure_public_session(
+            WebBaseLoader(
+                url,
+                requests_kwargs={
+                    "timeout": page_timeout,
+                    "headers": dict(policy.request_headers),
+                },
+            ),
+            proxy_url="" if proxy_fallback_only else proxy_url,
         )
 
     return build_loader
@@ -467,11 +565,11 @@ def _policy_http_loader_factory(
 PDF_DETECTED_FETCH_METHOD = "http_pdf_detected"
 
 
-def _pdf_loader_factory(headers: dict[str, str] | None) -> LoaderFactory:
+def _pdf_loader_factory(headers: dict[str, str] | None, *, proxy_url: str = "") -> LoaderFactory:
     """Build a PDF loader factory bound to one page's request headers."""
 
     def build_loader(url: str, page_timeout: int) -> Any:
-        return PdfPageLoader(url, page_timeout, headers=headers)
+        return PdfPageLoader(url, page_timeout, headers=headers, proxy_url=proxy_url)
 
     return build_loader
 
@@ -487,6 +585,10 @@ def _retry_pages_as_pdf(
     policies: dict[str, FetchPolicy],
     max_link_density: float,
     min_content_words: int,
+    deadline_at: float | None,
+    http_max_retries: int,
+    proxy_url: str = "",
+    proxy_fallback_only: bool = False,
 ) -> list[FetchedPage]:
     """Re-fetch responses that turned out to be PDF bytes behind an HTML URL."""
 
@@ -503,7 +605,10 @@ def _retry_pages_as_pdf(
             cache_ttl_seconds=0,
             max_concurrent_loads=1,
             document_cache=None,
-            loader_factory=_pdf_loader_factory(headers),
+            loader_factory=_pdf_loader_factory(headers, proxy_url=proxy_url),
+            deadline_at=deadline_at,
+            max_retries=http_max_retries,
+            proxy_fallback_only=proxy_fallback_only,
         )
         elapsed_ms = (time.monotonic() - started_at) * 1000
         logger.info("Re-fetching %s as PDF after detecting a PDF response body", page.url)
@@ -539,6 +644,8 @@ def _retry_pages_with_js_fallback(
     js_retry_budget: int = 2,
     max_link_density: float = DEFAULT_MAX_LINK_DENSITY,
     min_content_words: int = DEFAULT_MIN_CONTENT_WORDS,
+    deadline_at: float | None = None,
+    js_retry_on_load_failure: bool = False,
 ) -> list[FetchedPage]:
     """Re-render unreadable HTTP pages with a browser, newest signal first.
 
@@ -551,7 +658,11 @@ def _retry_pages_with_js_fallback(
     candidates = [
         index
         for index, page in enumerate(pages)
-        if _should_retry_with_js(page, policies.get(page.url, FetchPolicy()))
+        if _should_retry_with_js(
+            page,
+            policies.get(page.url, FetchPolicy()),
+            retry_on_load_failure=js_retry_on_load_failure,
+        )
     ]
     candidates.sort(
         key=lambda index: (
@@ -583,15 +694,28 @@ def _retry_pages_with_js_fallback(
                 loader_factory=js_loader_factory,
                 max_link_density=max_link_density,
                 min_content_words=min_content_words,
+                deadline_at=deadline_at,
             )
         )
     return retried_pages
 
 
-def _should_retry_with_js(page: FetchedPage, policy: FetchPolicy) -> bool:
-    """Return whether an HTTP result is worth one browser render."""
+def _should_retry_with_js(
+    page: FetchedPage,
+    policy: FetchPolicy,
+    *,
+    retry_on_load_failure: bool = False,
+) -> bool:
+    """Return whether an HTTP result is worth one browser render.
+
+    Pure network/policy failures get no browser retry by default: rendering an
+    unreachable host simply pays the same timeout twice. Browser rendering is
+    reserved for documents that arrived but look like a JS/login shell.
+    """
 
     if policy.force_js or page.fetch_method != "http":
+        return False
+    if page.load_failed and not retry_on_load_failure:
         return False
     structure = getattr(page, "structure", None)
     return not page.text or (structure is not None and structure.shape == "gateway")
@@ -608,12 +732,14 @@ def _fetch_js_fallback_page(
     loader_factory: LoaderFactory,
     max_link_density: float = DEFAULT_MAX_LINK_DENSITY,
     min_content_words: int = DEFAULT_MIN_CONTENT_WORDS,
+    deadline_at: float | None = None,
 ) -> FetchedPage:
     started_at = time.monotonic()
     documents, load_error = _load_js_documents(
         [page.url],
         timeout=timeout,
         loader_factory=loader_factory,
+        deadline_at=deadline_at,
     )
     elapsed_ms = (time.monotonic() - started_at) * 1000
     fallback_page = _page_from_documents(
@@ -678,6 +804,7 @@ def _page_from_documents(
             fetch_time_ms=elapsed_ms,
             error=error,
             fetch_method=fetch_method,
+            load_failed=True,
         )
 
     # Report how the content was really obtained, not which stage requested it.
